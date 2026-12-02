@@ -17,11 +17,10 @@ from typing import List, Optional, Dict
 
 import aiohttp
 
-from core.plugin import BasePlugin, logger, on, Priority, register
-from core.chat.message_utils import KiraMessageEvent, KiraMessageBatchEvent
+from core.plugin import BasePlugin, logger, register
+from core.chat.message_utils import KiraMessageBatchEvent
 from core.chat import MessageChain
 from core.chat.message_elements import Image, Text
-from core.provider import LLMRequest
 from core.utils.path_utils import get_data_path
 
 
@@ -84,6 +83,90 @@ STYLE_LABELS: dict[str, str] = {
     "realistic": "写实",
     "oil_painting": "油画",
     "watercolor": "水彩",
+}
+
+# ─── 参考图限制与顺序约定 ───────────────────────────────────────
+
+# Agnes 服务端硬限制：参考图 > 6 张直接 400（"输入图数量不能超过 6"）。
+# 形象图也占一个名额，所以这里是"总数"而不是"用户参考图数量"。
+MAX_REFERENCE_IMAGES = 6
+
+# 中国站 API 地址。platform.agnes-ai.cn 是网页控制台，不是 API；
+# 旧配置里写成 platform 会得到 404（HTML），这里自动纠正。
+CN_API_BASE = "https://api.agnes-ai.cn/v1/images/generations"
+
+# ─── 工具描述与参数（静态基础；initialize() 按配置动态补充）──────
+
+PLUGIN_ID = "agnes_image_gen"
+
+TOOL_DESCRIPTION = (
+    "通过 Agnes AI 生成图片并自动发送。用户要画图、生图、图生图时调用。\n\n"
+    "参考图用 reference_images 按顺序传（最多 6 张；'selfie' = Bot 形象图）。\n\n"
+    "prompt 由你写，插件原样发送。工具快速返回，完成后自动发图并通知；"
+    "简短告知用户即可，不要用 <file> 重发。"
+)
+
+STYLE_HINT_TEMPLATE = (
+    "\n\n风格参考（可选，默认：{default_style}；由你写进 prompt，插件不会自动追加；可选用/融合）：\n"
+    "动漫：{anime}\n"
+    "写实：{realistic}\n"
+    "油画：{oil_painting}\n"
+    "水彩：{watercolor}"
+)
+
+TOOL_PARAMS: dict = {
+    "type": "object",
+    "properties": {
+        "prompt": {
+            "type": "string",
+            "description": (
+                "完整英文生图提示词；插件原样发送，不改写、不追加风格词。\n"
+                "用 'reference image 1'、'reference image 2' 指代参考图，并写清从每张图取什么：\n"
+                "角色 / 背景 / 服装 / 物体 / 画风 / 构图（如 'the character from reference image 1'）。\n"
+                "参考图已带视觉信息，不要反推外貌，文字只需写依照什么来实现目标改变。"
+            ),
+        },
+        "reference_images": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "参考图列表，顺序就是最终顺序。第 1 个 = reference image 1……最多 6 个。\n"
+                "每项支持：http(s) URL、KiraAI 相对路径、绝对路径、data:image base64、"
+                "'selfie'（Bot 形象图）。\n"
+                "用户发图时填消息上下文里的 file_path。纯文生图留空。"
+            ),
+        },
+        "size": {
+            "type": "string",
+            "description": (
+                "尺寸档位：1K/2K/3K/4K。未指定时用插件默认值；"
+                "要高清/4K 时用 2K 或 4K；精确分辨率用 custom_size。"
+            ),
+        },
+        "ratio": {
+            "type": "string",
+            "description": (
+                "宽高比：1:1/3:4/4:3/16:9/9:16/2:3/3:2/21:9。"
+                "未指定时用插件默认值；custom_size 时无效。"
+            ),
+        },
+        "custom_size": {
+            "type": "string",
+            "description": (
+                "精确尺寸，格式 宽x高（如 1024x768）；仅用户明确要求时用；"
+                "未指定时用插件默认配置。"
+            ),
+        },
+        "count": {
+            "type": "integer",
+            "description": (
+                "生成张数，默认 1。Agnes 单次只回 1 张，插件分多次请求，"
+                "张数越多越慢。"
+            ),
+            "default": 1,
+        },
+    },
+    "required": ["prompt"],
 }
 
 
@@ -197,9 +280,18 @@ class AgnesImageGenPlugin(BasePlugin):
         # API 设置
         api_sec = cfg.get("section_api", {})
         self.api_key: str = api_sec.get("api_key", "")
-        self.api_base: str = api_sec.get(
-            "api_base", "https://apihub.agnes-ai.com/v1/images/generations"
-        )
+        api_base = str(
+            api_sec.get("api_base", "https://apihub.agnes-ai.com/v1/images/generations")
+            or ""
+        ).strip()
+        # 兼容旧配置：platform.agnes-ai.cn 是控制台网页，POST 会 404（返回 HTML）
+        if "platform.agnes-ai.cn" in api_base:
+            logger.warning(
+                "[agnes_image_gen] api_base 指向了中国站控制台（platform.agnes-ai.cn，"
+                "不是 API），已自动改为 https://api.agnes-ai.cn/v1/images/generations"
+            )
+            api_base = CN_API_BASE
+        self.api_base: str = api_base or "https://apihub.agnes-ai.com/v1/images/generations"
         self.model: str = api_sec.get("model", "agnes-image-2.5-flash")
         self.timeout: int = max(5, min(360, api_sec.get("timeout", 180)))
 
@@ -221,6 +313,10 @@ class AgnesImageGenPlugin(BasePlugin):
         self.default_style: str = gen_sec.get("default_style", "anime")
         if self.default_style not in STYLE_PROMPTS:
             self.default_style = "anime"
+        # 是否在工具描述里注入四种风格的英文参考（默认开）
+        self.inject_style_hint: bool = bool(
+            gen_sec.get("inject_style_hint", True)
+        )
         self.max_count: int = max(1, min(10, gen_sec.get("max_count", 4)))
         # 参考图预处理阈值：体积（字节）与像素数，超过才降采样。
         # Agnes 官方未公开参考图固定上限（413 的成因含"base64 image is too large"），
@@ -230,6 +326,10 @@ class AgnesImageGenPlugin(BasePlugin):
         )
         self.max_reference_pixels: int = max(
             0, int(gen_sec.get("max_reference_pixels", 32_000_000) or 0)
+        )
+        # 参考图 base64 总预算：单张上限挡不住"多张都刚好卡线"的请求体膨胀
+        self.max_total_reference_bytes: int = max(
+            0, int(gen_sec.get("max_total_reference_bytes", 32 * 1024 * 1024) or 0)
         )
 
         # 并发上限：每会话 / 全局（同时进行中的生成任务数，含排队等待的）
@@ -246,6 +346,10 @@ class AgnesImageGenPlugin(BasePlugin):
         # 自我形象参考图：优先用插件配置，未配置则自动读取 KiraAI 系统设置
         self.selfie_image_path: str = gen_sec.get("selfie_image_path", "")
         self._selfie_resolved: bool = bool(self.selfie_image_path)
+        # 形象图来源：config（插件显式配置，永不过期）/ bot_config / persona
+        self._selfie_source: str = "config" if self.selfie_image_path else ""
+        self._selfie_checked_at: float = 0.0
+        self._selfie_ttl: float = 60.0
 
         # 发送设置
         send_sec = cfg.get("section_sending", {})
@@ -268,6 +372,71 @@ class AgnesImageGenPlugin(BasePlugin):
         self._send_locks: Dict[str, asyncio.Lock] = {}
         # 运行期缓存清理任务（合并并发触发，避免清理风暴）
         self._cache_cleanup_task: Optional[asyncio.Task] = None
+
+    def _build_tool_description(self) -> str:
+        """静态基础描述 + 可选的风格参考（由 inject_style_hint 控制）"""
+        desc = TOOL_DESCRIPTION
+        if self.inject_style_hint:
+            desc += STYLE_HINT_TEMPLATE.format(
+                default_style=STYLE_LABELS.get(self.default_style, self.default_style),
+                **STYLE_PROMPTS,
+            )
+        return desc
+
+    def _build_tool_parameters(self) -> dict:
+        """在静态参数基础上填入当前配置的默认值（配置保存后会重新构建）"""
+        import copy as _copy
+
+        params = _copy.deepcopy(TOOL_PARAMS)
+        props = params["properties"]
+
+        size_desc = (
+            "尺寸档位：1K/2K/3K/4K。未指定时用插件默认值"
+            f"（当前：{self.default_size}）；要高清/4K 时用 2K 或 4K；"
+            "精确分辨率用 custom_size。"
+        )
+        props["size"]["description"] = size_desc
+        props["size"]["default"] = self.default_size
+
+        ratio_desc = (
+            "宽高比：1:1/3:4/4:3/16:9/9:16/2:3/3:2/21:9。未指定时用插件默认值"
+            f"（当前：{self.default_ratio}）；custom_size 时无效。"
+        )
+        props["ratio"]["description"] = ratio_desc
+        props["ratio"]["default"] = self.default_ratio
+
+        custom = self.custom_size or "未配置"
+        props["custom_size"]["description"] = (
+            "精确尺寸，格式 宽x高（如 1024x768）；仅用户明确要求时用；"
+            f"未指定时用插件默认配置（当前：{custom}）。"
+        )
+
+        props["count"]["description"] = (
+            f"生成张数，1~{self.max_count}，默认 1。"
+            "Agnes 单次只回 1 张，插件分多次请求，张数越多越慢。"
+        )
+        return params
+
+    def _refresh_tool_schema(self) -> None:
+        """在 _register_plugin_tools_for() 之前更新工具 meta
+
+        KiraAI 的 init_plugin 顺序是 initialize() → _register_plugin_tools_for()，
+        所以这里改 comp.tools 后，注册进 tool_mgr 的就是按当前配置生成的 schema。
+        只在插件加载/配置保存时执行一次，不进入请求热路径。
+        """
+        try:
+            import core.plugin.registry as plugin_registry
+
+            comp = plugin_registry._plugin_components.get(PLUGIN_ID)
+            if not comp or PLUGIN_ID not in comp.tools:
+                return
+            comp.tools[PLUGIN_ID]["description"] = self._build_tool_description()
+            comp.tools[PLUGIN_ID]["parameters"] = self._build_tool_parameters()
+        except Exception:
+            logger.debug(
+                "[agnes_image_gen] 刷新工具 schema 失败，使用静态兜底",
+                exc_info=True,
+            )
 
     async def initialize(self):
         """初始化存储目录，验证配置，清理缓存"""
@@ -295,6 +464,9 @@ class AgnesImageGenPlugin(BasePlugin):
                 f"{selfie_info})"
             )
 
+        # 在 _register_plugin_tools_for() 之前刷新工具描述/参数
+        self._refresh_tool_schema()
+
         await self._cleanup_cache()
 
     async def terminate(self):
@@ -319,15 +491,43 @@ class AgnesImageGenPlugin(BasePlugin):
 
         解析顺序（逐级回退，任何一级失败都继续往下试）：
         1. 插件配置 selfie_image_path（显式配置，最高优先级）
-        2. 已缓存的结果
-        3. KiraAI 2.x：bot_config.selfie.path
-        4. KiraAI 3.0：persona_mgr.get_reference_image()（3.0 已把 selfie 迁移到 persona 表，
-           bot_config.selfie 仅作一次性迁移用途，直接读配置在 3.0 上必然拿不到）
+        2. KiraAI 2.x：bot_config.selfie.path
+        3. KiraAI 3.0：persona_mgr.get_reference_image()（3.0 已把 selfie 迁移到 persona 表）
+
+        自动来源（bot_config/persona）带 60 秒 TTL：用户在 WebUI 换了形象图后，
+        插件不会一直用启动时缓存的旧路径。插件显式配置则永不自动覆盖。
 
         返回 None 表示确实没有可用形象图。
         """
-        if self._selfie_resolved and self.selfie_image_path:
-            return self.selfie_image_path
+        now = time.monotonic()
+
+        # 插件显式配置：直接使用；只有文件真的不存在时才回退到自动解析
+        if self._selfie_source == "config" and self.selfie_image_path:
+            try:
+                if self._resolve_local_reference_path(self.selfie_image_path) is not None:
+                    return self.selfie_image_path
+            except Exception:
+                pass
+            self._selfie_source = ""
+            self._selfie_resolved = False
+            self.selfie_image_path = ""
+
+        # 自动来源：TTL 内且文件仍存在则复用
+        if (
+            self._selfie_resolved
+            and self.selfie_image_path
+            and now - self._selfie_checked_at < self._selfie_ttl
+        ):
+            try:
+                if self._resolve_local_reference_path(self.selfie_image_path) is not None:
+                    return self.selfie_image_path
+            except Exception:
+                pass
+
+        # 过期/文件消失：清空后重新走一遍回退链
+        if self._selfie_source != "config":
+            self._selfie_resolved = False
+            self.selfie_image_path = ""
 
         # 2.x 旧配置（3.0 上该键已被迁移移除，取到 None/"" 自然跳过）
         if not self.selfie_image_path:
@@ -338,6 +538,7 @@ class AgnesImageGenPlugin(BasePlugin):
                 )
                 if kira_selfie and kira_selfie != "None":
                     self.selfie_image_path = str(kira_selfie)
+                    self._selfie_source = "bot_config"
                     logger.info(
                         "[agnes_image_gen] 自动读取 KiraAI 系统设置中的"
                         f" Bot 角色形象参考图: {self.selfie_image_path}"
@@ -354,6 +555,7 @@ class AgnesImageGenPlugin(BasePlugin):
                     ref_path = await getter()
                     if ref_path:
                         self.selfie_image_path = str(ref_path)
+                        self._selfie_source = "persona"
                         logger.info(
                             "[agnes_image_gen] 自动读取 KiraAI 角色形象参考图（persona）:"
                             f" {self.selfie_image_path}"
@@ -363,6 +565,7 @@ class AgnesImageGenPlugin(BasePlugin):
 
         if self.selfie_image_path:
             self._selfie_resolved = True
+            self._selfie_checked_at = time.monotonic()
             return self.selfie_image_path
         return None
 
@@ -644,6 +847,52 @@ class AgnesImageGenPlugin(BasePlugin):
         )
         return None, last_error or "未知错误"
 
+    async def _generate_images(
+        self,
+        prompt: str,
+        size: str,
+        ratio: str,
+        count: int,
+        reference_image_urls: Optional[List[str]] = None,
+    ) -> tuple[Optional[List[str]], str]:
+        """生成 count 张图（Agnes 单次请求只返回 1 张）
+
+        中国站实测：n>1 时文生图直接 400（"n 必须为 1"），图生图则静默只回 1 张。
+        因此这里固定 n=1，需要多张时由插件串行发多次请求。
+        任一批失败：已成功的照常返回（并附带错误说明），全失败才返回 None。
+        """
+        if count <= 1:
+            return await self._call_agnes_api(
+                prompt=prompt,
+                size=size,
+                ratio=ratio,
+                n=1,
+                reference_image_urls=reference_image_urls,
+            )
+
+        logger.info(
+            f"[agnes_image_gen] 请求 {count} 张：Agnes 单次只回 1 张，将分 {count} 次请求"
+        )
+        urls: List[str] = []
+        last_error = ""
+        for i in range(count):
+            batch, err = await self._call_agnes_api(
+                prompt=prompt,
+                size=size,
+                ratio=ratio,
+                n=1,
+                reference_image_urls=reference_image_urls,
+            )
+            if batch:
+                urls.extend(batch)
+            else:
+                last_error = f"第 {i + 1}/{count} 张失败：{err}"
+                logger.warning(f"[agnes_image_gen] {last_error}")
+                if not urls:
+                    return None, last_error
+                break
+        return urls, last_error
+
     @staticmethod
     def _format_api_error(status: int, error_text: str) -> str:
         """把 API 错误响应整理成可读的错误信息（供 LLM 转述给用户）"""
@@ -662,15 +911,7 @@ class AgnesImageGenPlugin(BasePlugin):
         except (json.JSONDecodeError, AttributeError):
             pass
 
-        hints = {
-            400: "请求参数有误（可能是尺寸/宽高比组合不被支持）",
-            401: "API Key 无效或已过期",
-            403: "API Key 无权限访问该模型",
-            404: "接口地址或模型名称不存在",
-            429: "请求过于频繁，已被限流",
-        }
-        hint = hints.get(status, "")
-        return f"HTTP {status} {hint}：{detail}" if hint else f"HTTP {status}：{detail}"
+        return f"HTTP {status}：{detail}" if detail else f"HTTP {status}"
 
     @staticmethod
     def _resolve_local_reference_path(reference: str) -> Optional[Path]:
@@ -823,21 +1064,165 @@ class AgnesImageGenPlugin(BasePlugin):
         except Exception:
             return None
 
-    async def _resolve_reference_image(self, reference: str) -> Optional[str]:
-        """解析参考图片来源，支持 URL 和本地文件路径
+    @staticmethod
+    def _gif_to_png_sync(data: bytes) -> Optional[bytes]:
+        """把 GIF 第一帧转成 PNG（同步实现，只在线程池调用）
 
-        本地文件路径会被自动解析为绝对路径并转为 base64 data URL，
-        以兼容 Agnes API 的 image 参数。
+        Agnes 服务端明确拒绝 GIF（400 "GIF image is not supported"），
+        而 QQ 表情/动图很常见。作为参考图只需要静态一帧，转 PNG 最稳。
+        """
+        try:
+            import io as _io
+            from PIL import Image as _PILImage
+
+            with _PILImage.open(_io.BytesIO(data)) as im:
+                im.seek(0)
+                frame = im.convert("RGBA")
+                try:
+                    buf = _io.BytesIO()
+                    frame.save(buf, "PNG", optimize=True)
+                    return buf.getvalue()
+                finally:
+                    frame.close()
+        except Exception as exc:
+            logger.warning(
+                f"[agnes_image_gen] GIF 参考图转 PNG 失败（{type(exc).__name__}）"
+            )
+            return None
+
+    async def _normalize_reference_bytes(
+        self, data: bytes, mime: str
+    ) -> tuple[Optional[bytes], str]:
+        """参考图格式/体积归一化：GIF→PNG，再按体积/像素预算降采样
+
+        Returns: (处理后的字节, MIME)；失败返回 (None, "")。
+        """
+        if mime == "image/gif":
+            converted = await asyncio.to_thread(self._gif_to_png_sync, data)
+            if converted is None:
+                return None, ""
+            data, mime = converted, "image/png"
+        return await self._prepare_reference_bytes(data, mime)
+
+    async def _fetch_reference_url(self, url: str) -> Optional[str]:
+        """把 http(s) 参考图下载后转成 data URL（失败时返回 None，由调用方回退）
+
+        这样做的原因：
+        - 部分 CDN 链接会过期/需要 Referer，服务端拉取会 400
+          （"media URL could not be downloaded"）；
+        - 下载到本地后，体积/像素预算和 GIF 归一化才能真正生效。
+        安全：只允许 http(s)，并拒绝解析到内网/环回地址的主机（防 SSRF）。
+        """
+        try:
+            from urllib.parse import urlparse
+            import ipaddress
+            import socket
+
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                return None
+            host = parsed.hostname
+            # 解析一次所有地址；任何一个落在内网/环回就直接放弃本地拉取
+            infos = await asyncio.to_thread(socket.getaddrinfo, host, None)
+            for info in infos:
+                try:
+                    ip = ipaddress.ip_address(info[4][0])
+                except ValueError:
+                    continue
+                if not ip.is_global:
+                    logger.warning(
+                        f"[agnes_image_gen] 参考图 URL 指向非公网地址，跳过本地下载: {host}"
+                    )
+                    return None
+
+            cap = self.max_reference_bytes or 20 * 1024 * 1024
+            timeout = aiohttp.ClientTimeout(total=30)
+            kwargs: dict = {"timeout": timeout}
+            if self.proxy:
+                kwargs["proxy"] = self.proxy
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, allow_redirects=False, **kwargs) as resp:
+                    if resp.status != 200:
+                        # 不跟随 3xx：避免公网 URL 跳转到内网（SSRF）。
+                        # 3xx/非 200 一律回退给服务端拉取原 URL。
+                        logger.warning(
+                            f"[agnes_image_gen] 参考图 URL 下载失败 HTTP {resp.status}: {url[:120]}"
+                        )
+                        return None
+                    chunks: List[bytes] = []
+                    size = 0
+                    async for chunk in resp.content.iter_chunked(1024 * 1024):
+                        size += len(chunk)
+                        if size > cap:
+                            logger.warning(
+                                f"[agnes_image_gen] 参考图 URL 超过 {cap} 字节，回退给服务端拉取"
+                            )
+                            return None
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+
+            mime = self._sniff_image_mime(raw)
+            if not mime:
+                logger.warning(
+                    f"[agnes_image_gen] 参考图 URL 不是可识别的图片: {url[:120]}"
+                )
+                return None
+            out, out_mime = await self._normalize_reference_bytes(raw, mime)
+            if out is None:
+                return None
+            b64 = await asyncio.to_thread(
+                lambda d: base64.b64encode(d).decode("ascii"), out
+            )
+            return f"data:{out_mime};base64,{b64}"
+        except Exception as exc:
+            logger.debug(
+                f"[agnes_image_gen] 参考图 URL 预下载失败（{type(exc).__name__}），回退给服务端: {url[:120]}"
+            )
+            return None
+
+    async def _resolve_reference_image(self, reference: str) -> Optional[str]:
+        """解析参考图片来源，支持 URL、data URL 和本地文件路径
+
+        - http(s)：优先下载后转 data URL（失败回退原 URL，让服务端再试一次）
+        - data:image/...：解码后统一走格式/体积归一化（避免绕过体积上限）
+        - 本地路径：多候选解析 → 魔数识别 → GIF 转 PNG → 超限降采样 → base64
 
         Returns:
-            可用的 URL 字符串，解析失败返回 None
+            可用的 URL 字符串（http(s) 或 data URL），解析失败返回 None
         """
         if not reference:
             return None
 
-        # 已经是 URL，直接返回
-        if reference.startswith(("http://", "https://", "data:")):
-            return reference
+        # 已经是 data URL：解码后归一化（GIF 转 PNG、超限压缩），避免大图绕过预算
+        if reference.startswith("data:"):
+            try:
+                header, b64_data = reference.split(",", 1)
+                if ";base64" not in header:
+                    return None
+                raw = base64.b64decode(b64_data, validate=True)
+            except Exception:
+                logger.warning("[agnes_image_gen] 参考图 data URL 解析失败")
+                return None
+            mime = self._sniff_image_mime(raw) or (
+                header[5:].split(";")[0] if header.startswith("data:") else ""
+            )
+            if not mime:
+                return None
+            out, out_mime = await self._normalize_reference_bytes(raw, mime)
+            if out is None:
+                return None
+            # 未做任何处理时直接复用原字符串，省一次 base64 编码
+            if out is raw and out_mime == mime:
+                return reference
+            b64 = await asyncio.to_thread(
+                lambda d: base64.b64encode(d).decode("ascii"), out
+            )
+            return f"data:{out_mime};base64,{b64}"
+
+        # http(s)：优先本地下载（防过期/防盗链导致的 400），失败回退原 URL
+        if reference.startswith(("http://", "https://")):
+            fetched = await self._fetch_reference_url(reference)
+            return fetched or reference
 
         # 本地文件路径：多候选解析
         try:
@@ -861,10 +1246,17 @@ class AgnesImageGenPlugin(BasePlugin):
                     "jpg": "image/jpeg",
                     "jpeg": "image/jpeg",
                     "webp": "image/webp",
-                    "gif": "image/gif",
-                }.get(suffix, "image/png")
-            # 参考图预处理（体积/像素超限才动，且一律丢线程池，绝不阻塞事件循环）
-            img_data, mime = await self._prepare_reference_bytes(img_data, mime)
+                    "bmp": "image/bmp",
+                }.get(suffix, "")
+            if not mime:
+                logger.warning(
+                    f"[agnes_image_gen] 参考图格式无法识别: {ref_path}"
+                )
+                return None
+            # 参考图预处理（GIF→PNG、体积/像素超限才动，且一律丢线程池）
+            img_data, mime = await self._normalize_reference_bytes(img_data, mime)
+            if img_data is None:
+                return None
             # base64 编码同样是 CPU 操作（20MB 约 72ms），放线程池
             b64 = await asyncio.to_thread(
                 lambda d: base64.b64encode(d).decode("ascii"), img_data
@@ -1178,103 +1570,8 @@ class AgnesImageGenPlugin(BasePlugin):
 
     @register.tool(
         name="agnes_image_gen",
-        description=(
-            "通过 Agnes AI 生成高质量图片并自动发送到聊天。"
-            "当用户要求生成图片、画图、AI 绘图、文生图、图生图时调用此工具。"
-            "支持多种风格（动漫/写实/油画/水彩）和多种尺寸（1K~4K 档位 + 8 种宽高比）。"
-            "如果用户提供了参考图片的 URL，使用 reference_image_url 参数进入图生图模式。"
-            "如果用户要求看 Bot 角色自身的形象图/自拍（如「你长什么样」「发张自拍」「看看你的样子」），"
-            "将 use_selfie 设为 true，工具会自动使用 Bot 角色自身的形象参考图进行图生图。"
-            "图片生成和发送全自动完成，你只需告知用户结果即可，不要再用 <file> 标签发图。"
-            "生成需要数十秒，工具会快速返回，图片生成完成后会自动发送并通知你，"
-            "收到通知后再告知用户图片已生成。"
-            "同一会话可同时进行多个生成任务（默认上限 5，全局 20），"
-            "若返回提示已达上限，说明前面还有任务在排队，请告知用户稍候，不要立即重复调用。"
-        ),
-        params={
-            "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": (
-                        "详细的英文图片描述提示词。"
-                        "如果用户用中文描述，务必翻译并扩写成富有细节的英文提示词，"
-                        "包括构图、风格、光照、色彩、背景等要素。"
-                        "默认风格为动漫插画。"
-                        "如果是生成 Bot 角色自身的形象图，用 'the character' 指代角色，"
-                        "不要描述外貌特征（参考图已有）。"
-                    ),
-                },
-                "size": {
-                    "type": "string",
-                    "description": (
-                        "图片尺寸档位。可选: 1K(约1024px), 2K(约2048px), "
-                        "3K(约3072px), 4K(约4096px)。"
-                        "默认 2K。用户要求高清/超清/4K 画质时用 2K 或 4K。"
-                        "如需精确尺寸，用 custom_size 参数（宽x高）。"
-                    ),
-                    "default": "2K",
-                },
-                "ratio": {
-                    "type": "string",
-                    "description": (
-                        "图片宽高比（配合 size 档位使用）。可选: "
-                        "1:1(正方形), 3:4(竖图), 4:3(横图), 16:9(宽屏), "
-                        "9:16(手机竖屏), 2:3, 3:2, 21:9(超宽屏)。"
-                        "默认 16:9。用户说竖图/横图/宽屏/手机壁纸时选择对应比例。"
-                        "使用 custom_size 精确尺寸时此参数无效。"
-                    ),
-                    "default": "16:9",
-                },
-                "custom_size": {
-                    "type": "string",
-                    "description": (
-                        "自定义精确尺寸，格式 宽x高（如 1024x768）。"
-                        "仅当用户明确要求特定分辨率时使用；"
-                        "未配置或格式非法时回退到 size 档位。"
-                    ),
-                },
-                "style": {
-                    "type": "string",
-                    "description": (
-                        "图片风格。可选: anime(动漫), realistic(写实), "
-                        "oil_painting(油画), watercolor(水彩)。默认 anime。"
-                    ),
-                    "default": "anime",
-                },
-                "count": {
-                    "type": "integer",
-                    "description": "生成图片数量，1~4。默认 1。",
-                    "default": 1,
-                },
-                "reference_image_url": {
-                    "type": "string",
-                    "description": (
-                        "参考图片，用于图生图模式。支持多张，用英文逗号分隔（最多 4 张）。"
-                        "每张支持三种形式："
-                        "1) http(s):// 图片 URL；"
-                        "2) KiraAI 相对路径（如 data/temp/xxx.jpg，消息上下文中图片的 file_path 就是这种）；"
-                        "3) 绝对路径。"
-                        "当用户发来图片并说「基于这张图」「图生图」「参考这张图」时，"
-                        "把该图片在消息上下文中的 file_path 填到这里。"
-                        "若用户想「角色形象 + 指定参考图」一起作为参考，可同时将 use_selfie 设为 true。"
-                        "（纯角色形象图/自拍场景用 use_selfie=true 即可，不必填此参数）"
-                    ),
-                },
-                "use_selfie": {
-                    "type": "boolean",
-                    "description": (
-                        "是否使用 Bot 角色自身的形象参考图进行图生图。"
-                        "当用户要求看 Bot 角色自身的图片（即「你」的图片），如说"
-                        "「你长什么样」「发张自拍」「发张你的照片」「看看你的样子」"
-                        "「你的二次元形象」「你换个场景/衣服看看」等时，设为 true。"
-                        "可以和其他参考图同时使用（如「用你的形象加上这张图的场景」），"
-                        "此时形象参考图会被放在参考图列表首位。"
-                    ),
-                },
-            },
-            "required": ["prompt"],
-        },
+        description=TOOL_DESCRIPTION,
+        params=TOOL_PARAMS,
     )
     async def agnes_image_gen(
         self,
@@ -1283,10 +1580,8 @@ class AgnesImageGenPlugin(BasePlugin):
         size: Optional[str] = None,
         ratio: Optional[str] = None,
         custom_size: Optional[str] = None,
-        style: Optional[str] = None,
         count: int = 1,
-        reference_image_url: str = "",
-        use_selfie: bool = False,
+        reference_images: Optional[List[str]] = None,
     ) -> str:
         """Agnes AI 图片生成工具
 
@@ -1305,65 +1600,97 @@ class AgnesImageGenPlugin(BasePlugin):
             size = self.default_size
         if ratio is None or ratio not in RATIO_OPTIONS:
             ratio = self.default_ratio
-        if style is None or style not in STYLE_PROMPTS:
-            style = self.default_style
-        count = max(1, min(self.max_count, count))
+        count = max(1, min(self.max_count, int(count or 1)))
 
         # 自定义精确尺寸：LLM 传了合法值优先用；否则用插件配置的宽高；都没有则用档位
         custom_size = (custom_size or "").strip().lower()
         if not re.fullmatch(r"\d{2,5}x\d{2,5}", custom_size):
             custom_size = self.custom_size
 
-        # 收集参考图列表（use_selfie 与 reference_image_url 可叠加）
+        # 收集参考图：reference_images 的顺序就是最终顺序（不重排、不去重）
+        if isinstance(reference_images, str):
+            # 防御：个别模型会把数组序列化成 JSON 字符串
+            text = reference_images.strip()
+            if text.startswith("[") and text.endswith("]"):
+                try:
+                    parsed = json.loads(text)
+                    reference_images = parsed if isinstance(parsed, list) else [text]
+                except Exception:
+                    reference_images = [text]
+            else:
+                reference_images = [text]
         raw_refs: List[str] = []
-        if use_selfie:
-            selfie_ref = await self._resolve_selfie_reference()
-            if not selfie_ref:
-                return (
-                    "错误：未配置自我形象参考图。"
-                    "请在 KiraAI 系统设置（角色形象参考图）或插件设置中配置后重试。"
-                )
-            raw_refs.append(selfie_ref)
-        if reference_image_url:
-            for part in reference_image_url.split(","):
-                part = part.strip()
-                if part:
-                    raw_refs.append(part)
+        has_selfie = False
+        for item in (reference_images or []):
+            item = str(item).strip()
+            if not item:
+                continue
+            if item.lower() == "selfie":
+                has_selfie = True
+            raw_refs.append(item)
 
-        # 参考图数量上限（Agnes API / litellm 对 image 数组有限制）
-        if len(raw_refs) > 4:
+        # 参考图数量上限：Agnes 服务端硬限制 6 张，超了直接 400
+        if len(raw_refs) > MAX_REFERENCE_IMAGES:
             return (
-                "错误：参考图最多支持 4 张，当前收到 "
+                f"错误：reference_images 最多支持 {MAX_REFERENCE_IMAGES} 张，当前收到 "
                 f"{len(raw_refs)} 张。请减少参考图数量后重试。"
             )
 
-        # 解析每张参考图（URL 直通 / 本地路径转 data URL），失败显式报错
+        # 解析 'selfie' 令牌（重复出现时仍按重复传，索引不变）
+        if has_selfie:
+            selfie_ref = await self._resolve_selfie_reference()
+            if not selfie_ref:
+                return (
+                    "错误：reference_images 里用了 'selfie'，但未配置 Bot 形象参考图。"
+                    "请在 KiraAI 系统设置（角色形象参考图）或插件设置中配置后重试。"
+                )
+            raw_refs = [
+                selfie_ref if str(r).strip().lower() == "selfie" else r
+                for r in raw_refs
+            ]
+
+        # 解析每张参考图（URL/本地路径/data URL），失败时带上下标，方便 LLM 修正
         ref_urls: List[str] = []
-        for ref in raw_refs:
+        for i, ref in enumerate(raw_refs, 1):
             resolved = await self._resolve_reference_image(ref)
             if resolved is None:
                 return (
-                    "错误：参考图解析失败，找不到文件："
+                    f"错误：reference_images[{i}] 解析失败"
+                    "（文件不存在、不是有效图片，或格式不支持）："
                     f"{ref}\n"
                     "支持的形式：\n"
                     "- http(s):// 图片 URL\n"
                     "- KiraAI 相对路径（如 data/temp/xxx.jpg 或 temp/xxx.jpg）\n"
                     "- 绝对路径（如 C:/.../data/temp/xxx.jpg）\n"
-                    "如果用户刚发来图片，请优先使用消息上下文中记录的 file_path。"
+                    "- data:image/...;base64,...\n"
+                    "- 特殊值 'selfie'\n"
+                    "GIF 会自动取第一帧转 PNG；如果用户刚发来图片，"
+                    "请优先使用消息上下文中记录的 file_path。"
                 )
             ref_urls.append(resolved)
 
-        # 构建完整提示词
-        style_prompt = STYLE_PROMPTS.get(style, STYLE_PROMPTS["anime"])
-        full_prompt = f"{prompt}, {style_prompt}"
+        # 参考图总预算：单张不超限，但多张叠加后 base64 仍可能把请求体撑爆
+        encoded_total = sum(len(u) for u in ref_urls if u.startswith("data:"))
+        if (
+            self.max_total_reference_bytes
+            and encoded_total > self.max_total_reference_bytes
+        ):
+            return (
+                "错误：参考图总大小 "
+                f"{encoded_total / 1048576:.1f}MB（base64）超过上限 "
+                f"{self.max_total_reference_bytes / 1048576:.0f}MB。"
+                "请减少参考图张数，或让用户发送更小的图片后重试。"
+            )
 
-        if use_selfie:
+        # prompt 原样发送：不锚定、不追加风格词、不改写
+        full_prompt = prompt
+
+        if has_selfie:
             mode_str = "角色形象图生图"
         elif ref_urls:
             mode_str = "图生图"
         else:
             mode_str = "文生图"
-        style_label = STYLE_LABELS.get(style, style)
         ratio_label = RATIO_LABELS.get(ratio, ratio)
 
         # 实际请求尺寸：自定义精确尺寸优先，否则用档位（档位才带 ratio）
@@ -1376,26 +1703,26 @@ class AgnesImageGenPlugin(BasePlugin):
 
         logger.info(
             f"[agnes_image_gen] 开始生成: "
-            f"模式={mode_str}, 风格={style_label}, 尺寸={size_desc}, "
-            f"数量={count}, 参考图={len(ref_urls)}张, prompt={full_prompt[:100]}..."
+            f"模式={mode_str}, 尺寸={size_desc}, "
+            f"数量={count}, 参考图={len(ref_urls)}张, "
+            f"prompt={full_prompt[:100]}..."
         )
 
         # 同步模式（async_generate=false）：保持原行为，工具等生成完再返回
         if not self.async_generate:
             sid = self._get_sid(event)
-            urls, err = await self._call_agnes_api(
+            urls, err = await self._generate_images(
                 prompt=full_prompt,
                 size=req_size,
                 ratio=ratio if use_ratio else "1:1",
-                n=count,
+                count=count,
                 reference_image_urls=ref_urls if ref_urls else None,
             )
             if not urls:
                 return (
                     "生成失败：Agnes AI API 调用失败（已自动重试 3 次）。\n"
                     f"具体错误：{err}\n"
-                    "请把具体错误转述给用户，并建议："
-                    "检查 API Key 是否有效、账户余额是否充足，或稍等 10~20 秒后再试。"
+                    "请把具体错误转述给用户。"
                 )
             sent_paths, dl_err = await self._download_and_send_locked(
                 sid, event, urls
@@ -1404,7 +1731,7 @@ class AgnesImageGenPlugin(BasePlugin):
                 return (
                     "生成失败：API 返回了图片链接，但所有图片下载或发送均失败。\n"
                     f"具体错误：{dl_err}\n"
-                    "请把具体错误转述给用户，并建议检查网络连接是否正常。"
+                    "请把具体错误转述给用户。"
                 )
             send_mode = (
                 "合并转发"
@@ -1415,7 +1742,7 @@ class AgnesImageGenPlugin(BasePlugin):
             return (
                 f"已成功以「{send_mode}」发送 {len(sent_paths)} 张图片到当前聊天。\n"
                 f"──────────────────────\n"
-                f"模式：{mode_str}  风格：{style_label}  尺寸：{size_desc}\n"
+                f"模式：{mode_str}  尺寸：{size_desc}\n"
                 f"──────────────────────\n"
                 f"这些图片已由工具直接发送完毕，你无需再次发送，也禁止使用 <file> 标签。\n"
                 f"请用中文简短告知用户图片已生成即可，不要重复描述图片内容。\n"
@@ -1438,11 +1765,11 @@ class AgnesImageGenPlugin(BasePlugin):
             try:
                 # 全局并发闸门：排队等待期间槽位已占用，因此上限判断是准确的
                 async with self._global_semaphore:
-                    urls, err = await self._call_agnes_api(
+                    urls, err = await self._generate_images(
                         prompt=full_prompt,
                         size=req_size,
                         ratio=ratio if use_ratio else "1:1",
-                        n=count,
+                        count=count,
                         reference_image_urls=ref_urls if ref_urls else None,
                     )
                     if not urls:
@@ -1450,8 +1777,7 @@ class AgnesImageGenPlugin(BasePlugin):
                             sid,
                             "系统通知：图片生成失败（Agnes API 调用失败，已自动重试3次）。\n"
                             f"具体错误：{err}\n"
-                            "请把具体错误转述给用户，并建议检查 API Key 是否有效、"
-                            "账户余额是否充足，或稍等 10~20 秒后再试，不要反复立即重试。",
+                            "请把具体错误转述给用户。",
                         )
                         return
                     sent, dl_err = await self._download_and_send_locked(sid, event_snapshot, urls)
@@ -1460,7 +1786,7 @@ class AgnesImageGenPlugin(BasePlugin):
                             sid,
                             "系统通知：图片生成成功但下载/发送失败。\n"
                             f"具体错误：{dl_err}\n"
-                            "请把具体错误转述给用户，并建议检查网络连接是否正常。",
+                            "请把具体错误转述给用户。",
                         )
                         return
                     send_mode = (
@@ -1505,50 +1831,7 @@ class AgnesImageGenPlugin(BasePlugin):
         self._gen_tasks[task_id] = task
         busy = self._session_busy(sid)
         return (
-            f"✅ 已开始生成图片（{mode_str}，{style_label}，{size_desc}），需要一点时间，"
+            f"✅ 已开始生成图片（{mode_str}，{size_desc}），需要一点时间，"
             f"完成后会自动发送到聊天，请告知用户稍候。"
             f"（本会话在途任务 {busy}/{self.max_concurrent_per_session}）"
         )
-
-    # ── Prompt 注入 ──────────────────────────────────────────────
-
-    @on.llm_request()
-    async def inject_tool_hint(self, event, req: LLMRequest, tag_set, *_):
-        """向 LLM 系统提示注入 agnes_image_gen 工具的使用说明"""
-        # 形象图可用性：启动时解析结果 + 未解析则本回合尝试一次（3.0 需读 persona）
-        try:
-            await self._resolve_selfie_reference()
-        except Exception:
-            logger.debug("[agnes_image_gen] 注入提示时解析形象图失败")
-        selfie_note = ""
-        if self.selfie_image_path:
-            selfie_note = (
-                "- **Bot 角色自身的形象参考图已配置**。"
-                "用户要求看 Bot 角色自身（即「你」）的图片时，将 use_selfie 设为 true——"
-                "例如用户说「你长什么样」「发张你的自拍」「看看你的样子」「你的形象图」"
-                "「你换个场景/衣服/姿势」「你拍张照」等。"
-                "可与 reference_image_url 同时使用（如「用你的形象 + 这张图的场景」）。"
-                "prompt 中用 'the character' 指代 Bot 角色，不要描述外貌特征（参考图已有）。\n"
-            )
-
-        for p in req.system_prompt:
-            if p.name == "tools":
-                hint = (
-                    "\n## agnes_image_gen - 图片生成\n"
-                    '- 用户说"画一张""生图""AI画图""生成图片"等 -> 调用此工具\n'
-                    "- **必须**把中文提示词翻译并扩写为详细的英文提示词（描述构图、风格、光照、色彩等）\n"
-                    "- 默认风格是动漫插画，用户可指定写实/油画/水彩\n"
-                    "- 尺寸用档位：1K/2K(默认)/3K/4K，配合 ratio 宽高比（1:1/3:4/4:3/16:9(默认)/9:16/2:3/3:2/21:9）。"
-                    "用户要求高清/超清/4K 画质时用 2K 或 4K；说竖图/横图/宽屏/壁纸时选对应 ratio；"
-                    "用户明确指定分辨率（如 1920x1080）时用 custom_size 参数（宽x高）\n"
-                    "- 图生图时：把用户刚发图片的 file_path（如 data/temp/xxx.jpg）"
-                    "填到 reference_image_url，本地路径会被自动处理；"
-                    "多张参考图用英文逗号分隔（最多 4 张）\n"
-                    + selfie_note +
-                    "- 图片由工具自动生成并发送到聊天，你只需回复简短确认，**严禁用 <file> 标签再次发图**\n"
-                    "- **可并发**：同一会话默认最多 5 个生成任务同时进行（全局 20）。"
-                    "用户连续要求多张图时，可连续多次调用本工具（例如「再画一张」→ 直接再调一次），"
-                    "不必等上一张完成；只有工具返回「已达上限」时才需让用户稍候\n"
-                )
-                p.content += hint
-                break

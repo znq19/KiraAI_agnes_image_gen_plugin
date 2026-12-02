@@ -14,7 +14,7 @@
         "type": "string",
         "name": "API 地址",
         "default": "https://apihub.agnes-ai.com/v1/images/generations",
-        "hint": "API 端点 URL。国际站默认即可；如无法生成可换中国站：https://platform.agnes-ai.cn/v1/images/generations"
+        "hint": "API 端点 URL。国际站默认即可；中国站请填 https://api.agnes-ai.cn/v1/images/generations（注意：platform.agnes-ai.cn 是控制台网页，不是 API，填了会 404）"
       },
       "model": {
         "type": "string",
@@ -61,17 +61,24 @@
         "default": 0,
         "hint": "可选。与自定义宽度配合使用。0=不启用"
       },
+      "inject_style_hint": {
+        "type": "switch",
+        "name": "注入风格提示词",
+        "default": true,
+        "hint": "开启：在工具描述里提供动漫/写实/油画/水彩四种英文风格参考，方便 Bot 选用或融合；但可能诱导 Bot 优先只用这几种，限制创意。关闭：工具描述里完全不提供风格词，Bot 自由发挥，但可能缺少风格词。默认开启。"
+      },
       "default_style": {
         "type": "string",
         "name": "默认风格",
         "options": ["anime", "realistic", "oil_painting", "watercolor"],
-        "default": "anime"
+        "default": "anime",
+        "hint": "默认风格标记；仅在开启「注入风格提示词」时出现在工具描述里，关闭后不生效。"
       },
       "max_count": {
         "type": "integer",
         "name": "单次最大生成张数",
         "default": 4,
-        "hint": "限制单次调用最多生成几张，范围 1~10"
+        "hint": "限制单次调用最多生成几张，范围 1~10。注意：Agnes 单次请求只返回 1 张，插件会自动分多次请求，张数越多耗时越长"
       },
       "async_generate": {
         "type": "switch",
@@ -95,13 +102,19 @@
         "type": "integer",
         "name": "参考图体积上限（字节）",
         "default": 20971520,
-        "hint": "本地参考图转为 base64 前的体积上限（默认 20MB）。超过则自动降采样，避免请求体过大被 API 拒（HTTP 413）。0=不检查体积。"
+        "hint": "单张参考图转为 base64 前的体积上限（默认 20MB）。超过则自动降采样，避免请求体过大被 API 拒（HTTP 413）。0=不检查体积。"
       },
       "max_reference_pixels": {
         "type": "integer",
         "name": "参考图像素数上限",
         "default": 32000000,
         "hint": "参考图像素总数上限（默认 3200 万，约 5656x5656）。超过则等比缩小，避免解码占用过多内存。压缩仅在此值或体积上限被突破时触发，未超限时零开销。0=不检查像素。"
+      },
+      "max_total_reference_bytes": {
+        "type": "integer",
+        "name": "参考图总大小上限（base64 字节）",
+        "default": 33554432,
+        "hint": "所有参考图 base64 编码后的总预算（默认 32MB）。单张上限挡不住多张叠加：6 张接近 20MB 的图会拼出上百 MB 请求体。超过则直接报错并提示减少张数。0=不检查总量。"
       },
       "selfie_image_path": {
         "type": "string",
