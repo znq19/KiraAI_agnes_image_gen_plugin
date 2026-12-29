@@ -96,6 +96,8 @@ class FakeClient:
             raise asyncio.TimeoutError(f"请求 {action} 超时")
         if self.mode == "conn":
             raise ConnectionError(f"NapCat WebSocket 未连接，无法执行 {action}")
+        if self.mode == "failed":
+            return {"status": "failed", "retcode": 100, "message": "转发失败"}
         return {"status": "ok", "retcode": 0, "data": {"message_id": 1}}
 
 
@@ -223,6 +225,24 @@ p6 = make_plugin(c6)
 ok6 = run(p6._send_forward_images(FakeEvent(), PATHS))
 check("老核心下仍发送成功", ok6 is True, repr(ok6))
 check("调用 1 次", len(c6.calls) == 1, str(c6.calls))
+
+print()
+print("═══ 6) ★ 返回 status=failed（不抛异常）⇒ 判失败并降级直发")
+c7 = FakeClient("failed")
+p7 = make_plugin(c7)
+check("★ status=failed 判失败", run(make_plugin(FakeClient("failed"))._send_forward_images(FakeEvent(), PATHS)) is False)
+run(p7._send_paths(FakeEvent(), PATHS))
+check("★ 降级逐张直发 2 条", len(p7.ctx.direct_sent) == 2, str(len(p7.ctx.direct_sent)))
+
+print()
+print("═══ 7) event.adapter=None 不崩（子代理无 source_event）")
+class NoAdapterEvent(FakeEvent):
+    adapter = None
+c8 = FakeClient("ok")
+p8 = make_plugin(c8)
+check("adapter=None 判非 QQ", run(p8._send_forward_images(NoAdapterEvent(), PATHS)) is False)
+run(p8._send_paths(NoAdapterEvent(), PATHS))
+check("adapter=None 降级直发 2 条", len(p8.ctx.direct_sent) == 2, str(len(p8.ctx.direct_sent)))
 
 print()
 if FAILS:
