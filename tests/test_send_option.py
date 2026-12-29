@@ -576,6 +576,30 @@ async def terminate_test():
 
 run(terminate_test())
 
+# ─── 25) 非 QQ 适配器：不限制平台，直发/通知正常 ──────────────────
+print()
+print("═══ 25) 非 QQ 平台（Telegram）：合并转发跳过，直接发送正常")
+p = make_plugin(async_generate=False)
+p.send_as_forward = True
+paths = [
+    str(TMP_DATA / "files" / "agnes" / "agnes_tg1.png"),
+    str(TMP_DATA / "files" / "agnes" / "agnes_tg2.png"),
+]
+stub_pipeline(p, urls=["u1", "u2"], paths=paths)
+tg_event = FakeEvent()
+tg_event.adapter = SimpleNamespace(platform="Telegram", name="tg")
+r = run(call_and_wait(p, tg_event, prompt="cat", send=True))
+check("非 QQ 多张直发 2 张", "已成功以「直接发送」发送 2 张图片" in r, r)
+check("send_message_chain 2 次", len(p.ctx.sent) == 2, str(len(p.ctx.sent)))
+
+p2 = make_plugin(async_generate=True)
+path = str(TMP_DATA / "files" / "agnes" / "agnes_tg_false.png")
+stub_pipeline(p2, paths=[path])
+tg2 = FakeEvent(sid="tg:dm:user1")
+tg2.adapter = SimpleNamespace(platform="Telegram", name="tg")
+r2 = run(call_and_wait(p2, tg2, prompt="cat", send=False))
+check("非 QQ send=false 异步通知", len(p2.ctx.notices) == 1 and p2.ctx.notices[0][0] == "tg:dm:user1", r2)
+
 print()
 if FAILS:
     print(f"✗ 失败 {len(FAILS)} 项: {FAILS}")
