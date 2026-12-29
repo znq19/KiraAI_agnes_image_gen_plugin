@@ -410,6 +410,172 @@ check("发送 1 次", len(ctx.sent) == 1, str(len(ctx.sent)))
 notice_text = ctx.notices[0][1][0][1][0] if ctx.notices else ""
 check("R9 成功通知", "1 张图片已以「直接发送」发送到聊天" in notice_text and path in notice_text, notice_text)
 
+# ─── 17) 槽位占位释放（create_task 失败不泄漏）────────────────────
+print()
+print("═══ 17) 槽位占位释放：_acquire_slot 后立即 _release_slot 不泄漏计数")
+p = make_plugin(async_generate=False)
+tid = p._acquire_slot("sid-slot")
+check("占位已登记", p._session_counts.get("sid-slot") == 1, str(p._session_counts))
+p._release_slot(tid, "sid-slot")
+check("占位释放后计数归零", "sid-slot" not in p._session_counts, str(p._session_counts))
+check("占位已移除", tid not in p._gen_tasks, str(p._gen_tasks))
+p._release_slot(tid, "sid-slot")  # 幂等
+check("重复释放安全", "sid-slot" not in p._session_counts)
+
+# ─── 18) 压力/清理：连续调用后状态表归零 ─────────────────────────
+print()
+print("═══ 18) 压力清理：100 次同步 + 100 次异步后无残留状态")
+
+
+async def stress_test():
+    p = make_plugin(async_generate=False)
+    path = str(TMP_DATA / "files" / "agnes" / "agnes_stress.png")
+    stub_pipeline(p, paths=[path])
+    for _ in range(100):
+        r = await p.agnes_image_gen(FakeEvent(), prompt="cat", send=False)
+        assert "已生成并保存" in r
+    check("同步后无会话计数", not p._session_counts, str(p._session_counts))
+    check("同步后无锁", not p._send_locks, str(p._send_locks))
+    check("同步后无锁计数", not p._send_lock_users, str(p._send_lock_users))
+    check("同步后无 inflight", not p._inflight_paths, str(p._inflight_paths))
+
+    p2 = make_plugin(async_generate=True)
+    path2 = str(TMP_DATA / "files" / "agnes" / "agnes_stress_async.png")
+    stub_pipeline(p2, paths=[path2])
+    for _ in range(100):
+        r = await p2.agnes_image_gen(FakeEvent(), prompt="cat", send=False)
+        assert "已开始生成" in r
+        tasks = [t for t in list(p2._gen_tasks.values()) if t]
+        await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.sleep(0.05)
+    check("异步后无任务登记", not p2._gen_tasks, str(p2._gen_tasks))
+    check("异步后无会话计数", not p2._session_counts, str(p2._session_counts))
+    check("异步后无锁", not p2._send_locks, str(p2._send_locks))
+    check("异步后无锁计数", not p2._send_lock_users, str(p2._send_lock_users))
+    check("异步后无 inflight", not p2._inflight_paths, str(p2._inflight_paths))
+    check("异步通知 100 条", len(p2.ctx.notices) == 100, str(len(p2.ctx.notices)))
+
+
+run(stress_test())
+
+# ─── 19) 多事件/多用户隔离 ───────────────────────────────────────
+print()
+print("═══ 19) 多事件隔离：各自 sid 不串")
+
+
+async def isolation_test():
+    p = make_plugin(async_generate=True)
+    path = str(TMP_DATA / "files" / "agnes" / "agnes_iso.png")
+    stub_pipeline(p, paths=[path])
+    for sid in ("qq:gm:1", "qq:gm:2"):
+        r = await p.agnes_image_gen(FakeEvent(sid=sid), prompt="cat", send=False)
+        assert "已开始生成" in r
+    tasks = [t for t in list(p._gen_tasks.values()) if t]
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.sleep(0.02)
+    sids = sorted(n[0] for n in p.ctx.notices)
+    check("异步通知各归各 sid", sids == ["qq:gm:1", "qq:gm:2"], str(sids))
+
+    p2 = make_plugin(async_generate=False)
+    stub_pipeline(p2, paths=[path])
+    await p2.agnes_image_gen(FakeEvent(sid="qq:gm:1"), prompt="cat", send=True)
+    await p2.agnes_image_gen(FakeEvent(sid="qq:gm:2"), prompt="cat", send=True)
+    sent_sids = [x[0] for x in p2.ctx.sent]
+    check("同步发送各归各 sid", sent_sids == ["qq:gm:1", "qq:gm:2"], str(sent_sids))
+
+
+run(isolation_test())
+
+# ─── 20) 缓存清理：旧文件按上限删、inflight/最近写入跳过 ────────────
+print()
+print("═══ 20) 缓存清理：删最旧、跳过 inflight 与最近写入")
+p = make_plugin(async_generate=False)
+p.max_cache_files = 2
+import os as _os
+import time as _time
+base = TMP_DATA / "files" / "agnes"
+old1 = base / "agnes_old1.png"
+old2 = base / "agnes_old2.png"
+new1 = base / "agnes_new1.png"
+for f in (old1, old2, new1):
+    f.write_bytes(b"x")
+now = _time.time()
+_os.utime(old1, (now - 1000, now - 1000))
+_os.utime(old2, (now - 900, now - 900))
+_os.utime(new1, (now, now))
+p._inflight_paths = {str(old1.absolute())}
+removed = p._cleanup_cache_sync(frozenset(p._inflight_paths))
+check("清理 1 个最旧非 inflight", removed == 1, str(removed))
+check("inflight 保留", old1.exists())
+check("旧文件被删", not old2.exists())
+check("最近写入保留", new1.exists())
+for f in (old1, old2, new1):
+    f.unlink(missing_ok=True)
+
+# ─── 21) SSRF：内网 URL 不本地下载 ────────────────────────────────
+print()
+print("═══ 21) SSRF：内网/环回 URL 跳过本地下载")
+p = make_plugin(async_generate=False)
+res = run(p._fetch_reference_url("http://127.0.0.1:9/x.png"))
+check("内网 URL 返回 None", res is None, str(res))
+
+# ─── 22) selfie 配置路径临时缺失不永久清空 ────────────────────────
+print()
+print("═══ 22) selfie 配置路径：文件后来出现仍能命中")
+p = make_plugin(async_generate=False)
+selfie = TMP_DATA / "selfie_cfg.png"
+p._configured_selfie_path = str(selfie)
+p.selfie_image_path = str(selfie)
+p._selfie_source = "config"
+p._selfie_resolved = True
+first = run(p._resolve_selfie_reference())
+check("文件不存在时回退 None", first is None, str(first))
+selfie.write_bytes(b"x")
+second = run(p._resolve_selfie_reference())
+check("文件出现后命中配置路径", second == str(selfie), str(second))
+check("来源恢复 config", p._selfie_source == "config", p._selfie_source)
+
+# ─── 23) adapter=None + send=true 多张：不崩，走直发 ────────────────
+print()
+print("═══ 23) adapter=None + send=true 多张：不崩，直接发送")
+p = make_plugin(async_generate=False)
+p.send_as_forward = True
+paths = [
+    str(TMP_DATA / "files" / "agnes" / "agnes_na1.png"),
+    str(TMP_DATA / "files" / "agnes" / "agnes_na2.png"),
+]
+stub_pipeline(p, urls=["u1", "u2"], paths=paths)
+r = run(call_and_wait(p, FakeEvent(adapter=False), prompt="cat", send=True))
+check("直发 2 张", "已成功以「直接发送」发送 2 张图片" in r, r)
+check("send_message_chain 2 次", len(p.ctx.sent) == 2, str(len(p.ctx.sent)))
+
+# ─── 24) 热重载/卸载：运行中任务被取消、状态清空 ───────────────────
+print()
+print("═══ 24) terminate：运行中的后台任务取消、状态清空")
+
+
+async def terminate_test():
+    p = make_plugin(async_generate=True)
+
+    async def slow_gen(**kw):
+        await asyncio.sleep(5)
+        return ["u"], ""
+
+    p._generate_images = slow_gen
+    r = await p.agnes_image_gen(FakeEvent(), prompt="cat", send=False)
+    assert "已开始生成" in r
+    tasks = [t for t in list(p._gen_tasks.values()) if t]
+    assert tasks
+    await p.terminate()
+    await asyncio.sleep(0.05)
+    check("任务已取消/结束", all(t.cancelled() or t.done() for t in tasks), str([t.done() for t in tasks]))
+    check("任务表清空", not p._gen_tasks, str(p._gen_tasks))
+    check("会话计数清空", not p._session_counts, str(p._session_counts))
+    check("锁表清空", not p._send_locks, str(p._send_locks))
+
+
+run(terminate_test())
+
 print()
 if FAILS:
     print(f"✗ 失败 {len(FAILS)} 项: {FAILS}")

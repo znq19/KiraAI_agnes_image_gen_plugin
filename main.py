@@ -193,6 +193,9 @@ _CACHE_INFLIGHT_GRACE = 30.0
 # 本地参考图读取前的硬上限（防超大文件先读进内存再检查）
 _MAX_REFERENCE_FILE_BYTES = 256 * 1024 * 1024
 
+# 生成图片下载的硬上限（防止异常 URL 返回超大内容把内存撑爆）
+_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+
 
 def _safe_int(value, default: int = 1) -> int:
     """把工具参数安全转成 int（失败回退默认值）"""
@@ -334,7 +337,7 @@ class AgnesImageGenPlugin(BasePlugin):
             api_base = CN_API_BASE
         self.api_base: str = api_base or "https://apihub.agnes-ai.com/v1/images/generations"
         self.model: str = api_sec.get("model", "agnes-image-2.5-flash")
-        self.timeout: int = max(5, min(360, api_sec.get("timeout", 180)))
+        self.timeout: int = max(5, min(360, _safe_int(api_sec.get("timeout", 180), 180)))
 
         # 生成设置
         gen_sec = cfg.get("section_generation", {})
@@ -345,8 +348,8 @@ class AgnesImageGenPlugin(BasePlugin):
         if self.default_ratio not in RATIO_OPTIONS:
             self.default_ratio = "16:9"
         # 自定义宽高（可选）：填了则 LLM 传 custom_size 时使用，宽高分开配置
-        self.custom_width: int = max(0, int(gen_sec.get("custom_width", 0) or 0))
-        self.custom_height: int = max(0, int(gen_sec.get("custom_height", 0) or 0))
+        self.custom_width: int = max(0, _safe_int(gen_sec.get("custom_width", 0), 0))
+        self.custom_height: int = max(0, _safe_int(gen_sec.get("custom_height", 0), 0))
         if self.custom_width and self.custom_height:
             self.custom_size: str = f"{self.custom_width}x{self.custom_height}"
         else:
@@ -355,8 +358,8 @@ class AgnesImageGenPlugin(BasePlugin):
         if self.default_style not in STYLE_PROMPTS:
             self.default_style = "anime"
         # 是否在工具描述里注入四种风格的英文参考（默认开）
-        self.inject_style_hint: bool = bool(
-            gen_sec.get("inject_style_hint", True)
+        self.inject_style_hint: bool = _parse_bool(
+            gen_sec.get("inject_style_hint", True), True
         )
         self.max_count: int = max(1, min(10, _safe_int(gen_sec.get("max_count", 4), 4)))
         # 参考图预处理阈值：体积（字节）与像素数，超过才降采样。
@@ -386,7 +389,7 @@ class AgnesImageGenPlugin(BasePlugin):
         )
 
         # 异步生成：工具快速返回，后台生成+发送，完成后 publish_notice 通知 LLM 接话（默认开）
-        self.async_generate: bool = gen_sec.get("async_generate", True)
+        self.async_generate: bool = _parse_bool(gen_sec.get("async_generate", True), True)
 
         # 自我形象参考图：优先用插件配置，未配置则自动读取 KiraAI 系统设置
         self._configured_selfie_path: str = gen_sec.get("selfie_image_path", "") or ""
@@ -399,7 +402,7 @@ class AgnesImageGenPlugin(BasePlugin):
 
         # 发送设置
         send_sec = cfg.get("section_sending", {})
-        self.send_as_forward: bool = send_sec.get("send_as_forward", True)
+        self.send_as_forward: bool = _parse_bool(send_sec.get("send_as_forward", True), True)
         # 合并转发等待回包秒数（NapCat 默认 10s，转发要打包上传图片，常不够）
         try:
             self.forward_timeout: float = max(
@@ -408,7 +411,7 @@ class AgnesImageGenPlugin(BasePlugin):
         except (TypeError, ValueError):
             self.forward_timeout = 60.0
         self.image_storage_dir: str = send_sec.get("image_storage_dir", "files/agnes")
-        self.save_generated: bool = send_sec.get("save_generated", True)
+        self.save_generated: bool = _parse_bool(send_sec.get("save_generated", True), True)
         self.max_cache_files: int = max(
             0, _safe_int(send_sec.get("max_cache_files", 100), 100)
         )
@@ -694,8 +697,9 @@ class AgnesImageGenPlugin(BasePlugin):
         用 task_id 是否仍登记在册作为"是否已释放"的判据，
         这样 terminate() 清空登记表后，迟到的回调不会误扣新任务的额度。
         """
-        if self._gen_tasks.pop(task_id, None) is None:
+        if task_id not in self._gen_tasks:
             return
+        self._gen_tasks.pop(task_id, None)
         left = self._session_counts.get(sid, 0) - 1
         if left > 0:
             self._session_counts[sid] = left
@@ -1410,7 +1414,21 @@ class AgnesImageGenPlugin(BasePlugin):
                         logger.error(f"[agnes_image_gen] {err}")
                         return None, err
 
-                    data = await resp.read()
+                    content_length = resp.content_length
+                    if content_length is not None and content_length > _MAX_DOWNLOAD_BYTES:
+                        err = f"下载文件过大（{content_length} bytes > {_MAX_DOWNLOAD_BYTES}）: {url[:100]}"
+                        logger.error(f"[agnes_image_gen] {err}")
+                        return None, err
+                    chunks: List[bytes] = []
+                    size = 0
+                    async for chunk in resp.content.iter_chunked(1024 * 1024):
+                        size += len(chunk)
+                        if size > _MAX_DOWNLOAD_BYTES:
+                            err = f"下载文件过大（超过 {_MAX_DOWNLOAD_BYTES} bytes）: {url[:100]}"
+                            logger.error(f"[agnes_image_gen] {err}")
+                            return None, err
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
                     local_path = self._storage_dir / filename
                     # 让文件名与真实内容一致：官方 QQ 适配器会把文件名作为
                     # file_name 上报给平台，扩展名与内容不符可能被拒或误判格式。
@@ -1561,7 +1579,7 @@ class AgnesImageGenPlugin(BasePlugin):
             return False
 
         # 获取机器人信息
-        adapter_config = adapter_inst.config if hasattr(adapter_inst, "config") else {}
+        adapter_config = getattr(adapter_inst, "config", None) or {}
         bot_nick = (
             adapter_config.get("nickname", "")
             or adapter_config.get("bot_name", "")
@@ -1645,7 +1663,13 @@ class AgnesImageGenPlugin(BasePlugin):
         inflight.update(local_paths)
         try:
             async with self._send_lock_ctx(sid):
-                sent_paths, send_errors, send_mode = await self._send_paths(event, local_paths)
+                try:
+                    sent_paths, send_errors, send_mode = await self._send_paths(
+                        event, local_paths
+                    )
+                except Exception as e:
+                    logger.exception("[agnes_image_gen] 发送过程异常")
+                    sent_paths, send_errors, send_mode = [], [f"发送异常: {e}"], ""
         finally:
             inflight.difference_update(local_paths)
 
@@ -1728,7 +1752,6 @@ class AgnesImageGenPlugin(BasePlugin):
     async def agnes_image_gen(
         self,
         event: Optional[KiraMessageBatchEvent] = None,
-        *,
         prompt: str = "",
         size: Optional[str] = None,
         ratio: Optional[str] = None,
