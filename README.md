@@ -1,7 +1,7 @@
 # Agnes AI 图片生成插件
 
 [![KiraAI](https://img.shields.io/badge/KiraAI-插件-blue)](https://github.com/znq19/KiraAI)
-[![版本](https://img.shields.io/badge/version-1.6.0-green)]()
+[![版本](https://img.shields.io/badge/version-1.6.1-green)]()
 [![Python](https://img.shields.io/badge/Python-3.10+-yellow)]()
 
 > 让 KiraAI 的 Bot 能通过 Agnes AI 快速生成高质量（大概是吧）图片，**默认自动发送到聊天**；也可以只生成不发送、拿本地路径自己用。
@@ -158,6 +158,14 @@ AGPLv 3.0
 
 <details>
 <summary>📜 更新日志</summary>
+
+### v1.6.1（2026-12-30）
+
+**⚙️ 提示词优化**
+- 工具描述精简并明确 `send=false` 行为；"不要用 `<img>/<file>` 标签重发"改为仅在发送后生效
+- 同步成功结果去掉强制"用中文"，与其它结果/通知保持语言中性
+- 异步完成通知补充 `<img>` 标签（KiraAI 3.5.5 本地图片发送标签）
+- 统一重试次数文案空格；`custom_size` 未配置时明确"将使用尺寸档位"；`size` 描述简化
 
 ### v1.6.0（2026-12-30）
 

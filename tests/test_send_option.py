@@ -600,6 +600,45 @@ tg2.adapter = SimpleNamespace(platform="Telegram", name="tg")
 r2 = run(call_and_wait(p2, tg2, prompt="cat", send=False))
 check("非 QQ send=false 异步通知", len(p2.ctx.notices) == 1 and p2.ctx.notices[0][0] == "tg:dm:user1", r2)
 
+# ─── 26) 提示词一致性（1.6.1）────────────────────────────────────
+print()
+print("═══ 26) 提示词一致性：工具描述/参数/结果")
+p = make_plugin(async_generate=False)
+desc = p._build_tool_description()
+params = p._build_tool_parameters()["properties"]
+check("工具描述含 send=false", "send=false" in desc)
+check("工具描述不再重复参考图段", "参考图用 reference_images" not in desc)
+check("工具描述 <img>/<file> 仅发送后", "发送后不要用 <img>/<file> 标签重发" in desc, desc[:160])
+check("send 描述完整", "子代理和无会话上下文默认不发送" in params["send"]["description"])
+check("size 描述简化", "高清/4K 用 2K/4K" in params["size"]["description"], params["size"]["description"])
+check("custom_size 未配置说明", "未配置，将使用尺寸档位" in params["custom_size"]["description"], params["custom_size"]["description"])
+
+p = make_plugin(async_generate=False)
+path = str(TMP_DATA / "files" / "agnes" / "agnes_prompt_r1.png")
+stub_pipeline(p, paths=[path])
+r = run(call_and_wait(p, FakeEvent(), prompt="cat", send=True))
+check("R1 不再强制中文", "请用中文" not in r and "请简短告知用户图片已生成" in r, r)
+check("R1 保留禁止 <file> 标签", "禁止使用 <file> 标签" in r, r)
+
+p = make_plugin(async_generate=True)
+path = str(TMP_DATA / "files" / "agnes" / "agnes_prompt_r9.png")
+stub_pipeline(p, paths=[path])
+r = run(call_and_wait(p, FakeEvent(), prompt="cat"))
+notice_text = p.ctx.notices[0][1][0][1][0] if p.ctx.notices else ""
+check("R9 含 <img>/<file> 且不强制中文", "不要再用 <img>/<file> 标签重发" in notice_text and "请用中文" not in notice_text, notice_text)
+
+p = make_plugin(async_generate=True)
+async def fail_gen(**kw):
+    return None, "HTTP 500"
+
+async def no_dl(urls):
+    return [], []
+p._generate_images = fail_gen
+p._download_all = no_dl
+r = run(call_and_wait(p, FakeEvent(), prompt="cat"))
+notice_text = p.ctx.notices[0][1][0][1][0] if p.ctx.notices else ""
+check("R13 重试次数空格统一", "已自动重试 3 次" in notice_text, notice_text)
+
 print()
 if FAILS:
     print(f"✗ 失败 {len(FAILS)} 项: {FAILS}")

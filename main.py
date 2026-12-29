@@ -103,10 +103,10 @@ TOOL_NAME = "agnes_image_gen"
 
 TOOL_DESCRIPTION = (
     "通过 Agnes AI 生成图片。用户要画图、生图、图生图时调用。\n\n"
-    "参考图用 reference_images 按顺序传（最多 6 张；'selfie' = Bot 形象图）。\n\n"
-    "prompt 由你写，插件原样发送。默认生成后发送到聊天；只需要生成图片、不需要发送时传 send=false"
-    "（子代理/无会话上下文默认不发送）。完成后会发送图片，或返回/通知生成结果；"
-    "简短告知用户即可，不要用 <file> 重发。"
+    "默认生成后发送到聊天；只需要生成图片、不需要发送时传 send=false"
+    "（子代理/无会话上下文默认不发送）。\n"
+    "完成后会发送图片，或返回/通知生成结果；简短告知用户即可，"
+    "发送后不要用 <img>/<file> 标签重发。"
 )
 
 STYLE_HINT_TEMPLATE = (
@@ -143,7 +143,7 @@ TOOL_PARAMS: dict = {
             "type": "string",
             "description": (
                 "尺寸档位：1K/2K/3K/4K。未指定时用插件默认值；"
-                "要高清/4K 时用 2K 或 4K；精确分辨率用 custom_size。"
+                "高清/4K 用 2K/4K；精确分辨率用 custom_size。"
             ),
         },
         "ratio": {
@@ -157,7 +157,7 @@ TOOL_PARAMS: dict = {
             "type": "string",
             "description": (
                 "精确尺寸，格式 宽x高（如 1024x768）；仅用户明确要求时用；"
-                "未指定时用插件默认配置。"
+                "未指定时用插件默认配置（未配置则用尺寸档位）。"
             ),
         },
         "count": {
@@ -450,7 +450,7 @@ class AgnesImageGenPlugin(BasePlugin):
 
         size_desc = (
             "尺寸档位：1K/2K/3K/4K。未指定时用插件默认值"
-            f"（当前：{self.default_size}）；要高清/4K 时用 2K 或 4K；"
+            f"（当前：{self.default_size}）；高清/4K 用 2K/4K；"
             "精确分辨率用 custom_size。"
         )
         props["size"]["description"] = size_desc
@@ -463,7 +463,7 @@ class AgnesImageGenPlugin(BasePlugin):
         props["ratio"]["description"] = ratio_desc
         props["ratio"]["default"] = self.default_ratio
 
-        custom = self.custom_size or "未配置"
+        custom = self.custom_size or "未配置，将使用尺寸档位"
         props["custom_size"]["description"] = (
             "精确尺寸，格式 宽x高（如 1024x768）；仅用户明确要求时用；"
             f"未指定时用插件默认配置（当前：{custom}）。"
@@ -2000,7 +2000,7 @@ class AgnesImageGenPlugin(BasePlugin):
                 f"模式：{mode_str}  尺寸：{size_desc}\n"
                 "──────────────────────\n"
                 "这些图片已由工具直接发送完毕，你无需再次发送，也禁止使用 <file> 标签。\n"
-                "请用中文简短告知用户图片已生成即可，不要重复描述图片内容。\n"
+                "请简短告知用户图片已生成即可，不要重复描述图片内容。\n"
                 f"生成的文件：\n{paths_str}{notes}"
             )
 
@@ -2030,7 +2030,7 @@ class AgnesImageGenPlugin(BasePlugin):
                     if not urls:
                         await self._publish_notice(
                             sid,
-                            "系统通知：图片生成失败（Agnes API 调用失败，已自动重试3次）。\n"
+                            "系统通知：图片生成失败（Agnes API 调用失败，已自动重试 3 次）。\n"
                             f"具体错误：{gen_err}\n"
                             "请把具体错误转述给用户。",
                         )
@@ -2104,7 +2104,7 @@ class AgnesImageGenPlugin(BasePlugin):
                         notice = (
                             f"系统通知：{mode_str}完成，{n_label} 张图片已以「{send_mode}」"
                             f"发送到聊天，尺寸 {size_desc}。"
-                            "请用一两句话告知用户图片已生成，不要重复发送、不要使用 <file> 标签。"
+                            "请用一两句话告知用户图片已生成，不要再用 <img>/<file> 标签重发。"
                             f"生成的文件：\n{paths_str}{notes}"
                         )
                     await self._publish_notice(sid, notice)
