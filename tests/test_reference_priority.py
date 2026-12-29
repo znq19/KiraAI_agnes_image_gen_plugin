@@ -143,7 +143,7 @@ async def case(refs, prompt="a girl", has_persona=True):
         return ["https://example.com/x.png"], ""
 
     async def fake_send(sid, event, urls):
-        return ["/tmp/x.png"], ""
+        return ["/tmp/x.png"], ["/tmp/x.png"], [], "直接发送"
 
     p._resolve_selfie_reference = fake_selfie
     p._resolve_reference_image = fake_resolve

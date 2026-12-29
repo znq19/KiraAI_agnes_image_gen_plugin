@@ -1,9 +1,9 @@
 {
   "plugin_id": "agnes_image_gen",
   "display_name": "Agnes AI 图片生成",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "author": "znq19",
-  "description": "通过 Agnes AI API 生成图片，支持文生图和图生图，生成后自动发送到聊天（支持合并转发）",
+  "description": "通过 Agnes AI API 生成图片，支持文生图和图生图；可发送到聊天，也可只生成不发送并返回本地路径",
   "repo": "https://github.com/znq19/KiraAI_agnes_image_gen_plugin",
   "core_version": ">=2.6.1",
   "icon": "icon.png"

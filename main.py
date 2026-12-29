@@ -12,6 +12,7 @@ import os
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional, Dict
 
@@ -98,11 +99,13 @@ CN_API_BASE = "https://api.agnes-ai.cn/v1/images/generations"
 # ─── 工具描述与参数（静态基础；initialize() 按配置动态补充）──────
 
 PLUGIN_ID = "agnes_image_gen"
+TOOL_NAME = "agnes_image_gen"
 
 TOOL_DESCRIPTION = (
-    "通过 Agnes AI 生成图片并自动发送。用户要画图、生图、图生图时调用。\n\n"
+    "通过 Agnes AI 生成图片。用户要画图、生图、图生图时调用。\n\n"
     "参考图用 reference_images 按顺序传（最多 6 张；'selfie' = Bot 形象图）。\n\n"
-    "prompt 由你写，插件原样发送。工具快速返回，完成后自动发图并通知；"
+    "prompt 由你写，插件原样发送。默认生成后发送到聊天；只需要生成图片、不需要发送时传 send=false"
+    "（子代理/无会话上下文默认不发送）。完成后会发送图片，或返回/通知生成结果；"
     "简短告知用户即可，不要用 <file> 重发。"
 )
 
@@ -165,6 +168,14 @@ TOOL_PARAMS: dict = {
             ),
             "default": 1,
         },
+        "send": {
+            "type": "boolean",
+            "description": (
+                "是否把生成的图片发送到当前聊天。true=发送；false=只生成并保存，不发送"
+                "（结果/通知里给出本地文件路径）。省略时：普通会话默认发送；"
+                "子代理和无会话上下文默认不发送。"
+            ),
+        },
     },
     "required": ["prompt"],
 }
@@ -178,6 +189,39 @@ _EST_BYTES_PER_PIXEL = 0.676
 
 # 运行期缓存清理时，跳过最近这么多秒内写入的文件（可能正在发送途中）
 _CACHE_INFLIGHT_GRACE = 30.0
+
+# 本地参考图读取前的硬上限（防超大文件先读进内存再检查）
+_MAX_REFERENCE_FILE_BYTES = 256 * 1024 * 1024
+
+# 生成图片下载的硬上限（防止异常 URL 返回超大内容把内存撑爆）
+_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+
+
+def _safe_int(value, default: int = 1) -> int:
+    """把工具参数安全转成 int（失败回退默认值）"""
+    try:
+        if isinstance(value, bool):
+            return int(value)
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _parse_bool(value, default: bool) -> bool:
+    """把工具参数安全转成 bool（支持 bool / 数字 / 常见字符串）"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "y", "on", "是", "发", "发送"}:
+            return True
+        if text in {"0", "false", "no", "n", "off", "否", "不", "不发", "不发送"}:
+            return False
+    return default
 
 
 def _compute_target_edge(max_bytes: int, max_pixels: int,
@@ -293,7 +337,7 @@ class AgnesImageGenPlugin(BasePlugin):
             api_base = CN_API_BASE
         self.api_base: str = api_base or "https://apihub.agnes-ai.com/v1/images/generations"
         self.model: str = api_sec.get("model", "agnes-image-2.5-flash")
-        self.timeout: int = max(5, min(360, api_sec.get("timeout", 180)))
+        self.timeout: int = max(5, min(360, _safe_int(api_sec.get("timeout", 180), 180)))
 
         # 生成设置
         gen_sec = cfg.get("section_generation", {})
@@ -304,8 +348,8 @@ class AgnesImageGenPlugin(BasePlugin):
         if self.default_ratio not in RATIO_OPTIONS:
             self.default_ratio = "16:9"
         # 自定义宽高（可选）：填了则 LLM 传 custom_size 时使用，宽高分开配置
-        self.custom_width: int = max(0, int(gen_sec.get("custom_width", 0) or 0))
-        self.custom_height: int = max(0, int(gen_sec.get("custom_height", 0) or 0))
+        self.custom_width: int = max(0, _safe_int(gen_sec.get("custom_width", 0), 0))
+        self.custom_height: int = max(0, _safe_int(gen_sec.get("custom_height", 0), 0))
         if self.custom_width and self.custom_height:
             self.custom_size: str = f"{self.custom_width}x{self.custom_height}"
         else:
@@ -314,37 +358,42 @@ class AgnesImageGenPlugin(BasePlugin):
         if self.default_style not in STYLE_PROMPTS:
             self.default_style = "anime"
         # 是否在工具描述里注入四种风格的英文参考（默认开）
-        self.inject_style_hint: bool = bool(
-            gen_sec.get("inject_style_hint", True)
+        self.inject_style_hint: bool = _parse_bool(
+            gen_sec.get("inject_style_hint", True), True
         )
-        self.max_count: int = max(1, min(10, gen_sec.get("max_count", 4)))
+        self.max_count: int = max(1, min(10, _safe_int(gen_sec.get("max_count", 4), 4)))
         # 参考图预处理阈值：体积（字节）与像素数，超过才降采样。
         # Agnes 官方未公开参考图固定上限（413 的成因含"base64 image is too large"），
         # 故用保守可配阈值提前规避；两者都为 0 则完全不做预处理。
         self.max_reference_bytes: int = max(
-            0, int(gen_sec.get("max_reference_bytes", 20 * 1024 * 1024) or 0)
+            0, _safe_int(gen_sec.get("max_reference_bytes", 20 * 1024 * 1024), 20 * 1024 * 1024)
         )
         self.max_reference_pixels: int = max(
-            0, int(gen_sec.get("max_reference_pixels", 32_000_000) or 0)
+            0, _safe_int(gen_sec.get("max_reference_pixels", 32_000_000), 32_000_000)
         )
         # 参考图 base64 总预算：单张上限挡不住"多张都刚好卡线"的请求体膨胀
         self.max_total_reference_bytes: int = max(
-            0, int(gen_sec.get("max_total_reference_bytes", 32 * 1024 * 1024) or 0)
+            0,
+            _safe_int(
+                gen_sec.get("max_total_reference_bytes", 32 * 1024 * 1024),
+                32 * 1024 * 1024,
+            ),
         )
 
         # 并发上限：每会话 / 全局（同时进行中的生成任务数，含排队等待的）
         self.max_concurrent_per_session: int = max(
-            1, min(50, int(gen_sec.get("max_concurrent_per_session", 5) or 5))
+            1, min(50, _safe_int(gen_sec.get("max_concurrent_per_session", 5), 5))
         )
         self.max_concurrent_global: int = max(
-            1, min(200, int(gen_sec.get("max_concurrent_global", 20) or 20))
+            1, min(200, _safe_int(gen_sec.get("max_concurrent_global", 20), 20))
         )
 
         # 异步生成：工具快速返回，后台生成+发送，完成后 publish_notice 通知 LLM 接话（默认开）
-        self.async_generate: bool = gen_sec.get("async_generate", True)
+        self.async_generate: bool = _parse_bool(gen_sec.get("async_generate", True), True)
 
         # 自我形象参考图：优先用插件配置，未配置则自动读取 KiraAI 系统设置
-        self.selfie_image_path: str = gen_sec.get("selfie_image_path", "")
+        self._configured_selfie_path: str = gen_sec.get("selfie_image_path", "") or ""
+        self.selfie_image_path: str = self._configured_selfie_path
         self._selfie_resolved: bool = bool(self.selfie_image_path)
         # 形象图来源：config（插件显式配置，永不过期）/ bot_config / persona
         self._selfie_source: str = "config" if self.selfie_image_path else ""
@@ -353,12 +402,19 @@ class AgnesImageGenPlugin(BasePlugin):
 
         # 发送设置
         send_sec = cfg.get("section_sending", {})
-        self.send_as_forward: bool = send_sec.get("send_as_forward", True)
+        self.send_as_forward: bool = _parse_bool(send_sec.get("send_as_forward", True), True)
         # 合并转发等待回包秒数（NapCat 默认 10s，转发要打包上传图片，常不够）
-        self.forward_timeout: float = float(send_sec.get("forward_timeout", 60) or 0)
+        try:
+            self.forward_timeout: float = max(
+                0.0, min(300.0, float(send_sec.get("forward_timeout", 60) or 0))
+            )
+        except (TypeError, ValueError):
+            self.forward_timeout = 60.0
         self.image_storage_dir: str = send_sec.get("image_storage_dir", "files/agnes")
-        self.save_generated: bool = send_sec.get("save_generated", True)
-        self.max_cache_files: int = send_sec.get("max_cache_files", 100)
+        self.save_generated: bool = _parse_bool(send_sec.get("save_generated", True), True)
+        self.max_cache_files: int = max(
+            0, _safe_int(send_sec.get("max_cache_files", 100), 100)
+        )
         self.proxy: str = send_sec.get("proxy", "")
 
         self._storage_dir: Optional[Path] = None
@@ -366,10 +422,12 @@ class AgnesImageGenPlugin(BasePlugin):
         self._gen_tasks: Dict[str, asyncio.Task] = {}
         # 每个会话正在进行的任务数（含排队等待）
         self._session_counts: Dict[str, int] = {}
-        # 在途参考图临时文件，任务结束即删（避免磁盘堆积）
-        # 在途参考图临时文件，任务结束即删（避免磁盘堆积）
         # 会话级发送锁：并发生成，但发送串行（避免消息交错/合并转发互相打断）
         self._send_locks: Dict[str, asyncio.Lock] = {}
+        # 发送锁使用计数（引用计数：0 且未锁才回收，避免误删）
+        self._send_lock_users: Dict[str, int] = {}
+        # 正在发送途中的文件路径（缓存清理跳过，避免删掉正在发的图）
+        self._inflight_paths: set = set()
         # 运行期缓存清理任务（合并并发触发，避免清理风暴）
         self._cache_cleanup_task: Optional[asyncio.Task] = None
 
@@ -427,21 +485,44 @@ class AgnesImageGenPlugin(BasePlugin):
         try:
             import core.plugin.registry as plugin_registry
 
-            comp = plugin_registry._plugin_components.get(PLUGIN_ID)
-            if not comp or PLUGIN_ID not in comp.tools:
+            comps = getattr(plugin_registry, "_plugin_components", None) or {}
+            comp = comps.get(PLUGIN_ID)
+            if not comp:
                 return
-            comp.tools[PLUGIN_ID]["description"] = self._build_tool_description()
-            comp.tools[PLUGIN_ID]["parameters"] = self._build_tool_parameters()
+            tools = getattr(comp, "tools", None) or {}
+            meta = tools.get(TOOL_NAME)
+            if not meta:
+                return
+            meta["description"] = self._build_tool_description()
+            meta["parameters"] = self._build_tool_parameters()
         except Exception:
             logger.debug(
                 "[agnes_image_gen] 刷新工具 schema 失败，使用静态兜底",
                 exc_info=True,
             )
 
+    def _resolve_storage_dir(self, data_dir: Path) -> Path:
+        """把 image_storage_dir 收敛到 data/ 内（绝对路径/.. 不允许逃出）"""
+        raw = str(self.image_storage_dir or "").strip().replace("\\", "/")
+        if not raw:
+            raw = "files/agnes"
+        data_root = data_dir.resolve()
+        try:
+            candidate = (data_dir / raw).resolve()
+            candidate.relative_to(data_root)
+            return candidate
+        except (ValueError, OSError):
+            logger.warning(
+                "[agnes_image_gen] image_storage_dir=%r 不在 data/ 目录内，"
+                "已回退到 files/agnes",
+                self.image_storage_dir,
+            )
+            return data_root / "files" / "agnes"
+
     async def initialize(self):
         """初始化存储目录，验证配置，清理缓存"""
         data_dir = Path(get_data_path())
-        self._storage_dir = data_dir / self.image_storage_dir
+        self._storage_dir = self._resolve_storage_dir(data_dir)
         self._storage_dir.mkdir(parents=True, exist_ok=True)
 
         if not self.api_key:
@@ -477,6 +558,8 @@ class AgnesImageGenPlugin(BasePlugin):
         self._gen_tasks.clear()
         self._session_counts.clear()
         self._send_locks.clear()
+        self._send_lock_users.clear()
+        self._inflight_paths.clear()
         if self._cache_cleanup_task is not None:
             if not self._cache_cleanup_task.done():
                 self._cache_cleanup_task.cancel()
@@ -501,20 +584,22 @@ class AgnesImageGenPlugin(BasePlugin):
         """
         now = time.monotonic()
 
-        # 插件显式配置：直接使用；只有文件真的不存在时才回退到自动解析
-        if self._selfie_source == "config" and self.selfie_image_path:
+        # 插件显式配置：每次优先重试；文件暂时不存在也不永久清空配置
+        if self._configured_selfie_path:
             try:
-                if self._resolve_local_reference_path(self.selfie_image_path) is not None:
+                if self._resolve_local_reference_path(self._configured_selfie_path) is not None:
+                    self.selfie_image_path = self._configured_selfie_path
+                    self._selfie_source = "config"
+                    self._selfie_resolved = True
+                    self._selfie_checked_at = now
                     return self.selfie_image_path
             except Exception:
                 pass
-            self._selfie_source = ""
-            self._selfie_resolved = False
-            self.selfie_image_path = ""
 
         # 自动来源：TTL 内且文件仍存在则复用
         if (
-            self._selfie_resolved
+            self._selfie_source != "config"
+            and self._selfie_resolved
             and self.selfie_image_path
             and now - self._selfie_checked_at < self._selfie_ttl
         ):
@@ -525,9 +610,10 @@ class AgnesImageGenPlugin(BasePlugin):
                 pass
 
         # 过期/文件消失：清空后重新走一遍回退链
-        if self._selfie_source != "config":
-            self._selfie_resolved = False
-            self.selfie_image_path = ""
+        self._selfie_resolved = False
+        self.selfie_image_path = ""
+        if self._selfie_source == "config":
+            self._selfie_source = ""
 
         # 2.x 旧配置（3.0 上该键已被迁移移除，取到 None/"" 自然跳过）
         if not self.selfie_image_path:
@@ -611,35 +697,49 @@ class AgnesImageGenPlugin(BasePlugin):
         用 task_id 是否仍登记在册作为"是否已释放"的判据，
         这样 terminate() 清空登记表后，迟到的回调不会误扣新任务的额度。
         """
-        if self._gen_tasks.pop(task_id, None) is None:
+        if task_id not in self._gen_tasks:
             return
+        self._gen_tasks.pop(task_id, None)
         left = self._session_counts.get(sid, 0) - 1
         if left > 0:
             self._session_counts[sid] = left
         else:
             self._session_counts.pop(sid, None)
-            # 会话静默后回收发送锁，避免长期运行下字典无界增长
-            lock = self._send_locks.get(sid)
-            if lock is not None and not lock.locked():
-                self._send_locks.pop(sid, None)
 
     def _session_busy(self, sid: str) -> int:
         """该会话在途任务数（供状态查询/日志）"""
         return self._session_counts.get(sid, 0)
 
-    def _send_lock(self, sid: str) -> asyncio.Lock:
-        """会话级发送锁
+    @asynccontextmanager
+    async def _send_lock_ctx(self, sid: str):
+        """会话级发送锁（引用计数：0 且未锁才回收，避免 sync/async 混用误删）
 
         框架只在发送 LLM 文本输出时持有会话锁（2.x message_manager / 3.0 execute stage），
         插件直接调用 send_message_chain 并不在其保护范围内。
         并发任务若同时发图，消息可能交错、合并转发可能互相打断，
         因此插件侧自行串行化"下载+发送"这一步（生成仍并发）。
         """
-        lock = self._send_locks.get(sid)
+        locks = self._send_locks
+        users = getattr(self, "_send_lock_users", None)
+        if users is None:
+            users = {}
+            self._send_lock_users = users
+        lock = locks.get(sid)
         if lock is None:
             lock = asyncio.Lock()
-            self._send_locks[sid] = lock
-        return lock
+            locks[sid] = lock
+        users[sid] = users.get(sid, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            left = users.get(sid, 1) - 1
+            if left > 0:
+                users[sid] = left
+            else:
+                users.pop(sid, None)
+                if not lock.locked() and locks.get(sid) is lock:
+                    locks.pop(sid, None)
 
     # ── 缓存管理 ─────────────────────────────────────────────────
 
@@ -648,39 +748,46 @@ class AgnesImageGenPlugin(BasePlugin):
         if self.max_cache_files <= 0 or not self._storage_dir:
             return
         try:
-            removed = await asyncio.to_thread(self._cleanup_cache_sync)
+            inflight = frozenset(getattr(self, "_inflight_paths", ()) or ())
+            removed = await asyncio.to_thread(self._cleanup_cache_sync, inflight)
             if removed:
                 logger.info(f"[agnes_image_gen] 清理了 {removed} 个过期缓存文件")
         except Exception as e:
             logger.warning(f"[agnes_image_gen] 缓存清理失败: {e}")
 
-    def _cleanup_cache_sync(self) -> int:
+    def _cleanup_cache_sync(self, inflight=frozenset()) -> int:
         """同步实现：按 mtime 排序后删除超出上限的旧文件
 
         并发安全：同一时刻可能有其他任务刚下载完文件、正准备发送。
-        这里跳过"最近 N 秒内被修改过"的文件（in-flight），
+        这里跳过"最近 N 秒内被修改过"的文件（in-flight），以及正在发送中的路径，
         确保不会把正在发送途中的图片删掉（否则用户会收到损坏的图片）。
+        单个文件 stat/unlink 失败只跳过该文件，不中止整次清理。
         """
         import time as _time
-        files = sorted(
-            self._storage_dir.glob("agnes_*"),
-            key=lambda f: f.stat().st_mtime,
-        )
-        excess = len(files) - self.max_cache_files
+        entries = []
+        for f in self._storage_dir.glob("agnes_*"):
+            try:
+                entries.append((f.stat().st_mtime, f))
+            except OSError:
+                continue
+        entries.sort(key=lambda item: item[0])
+        excess = len(entries) - self.max_cache_files
         if excess <= 0:
             return 0
         cutoff = _time.time() - _CACHE_INFLIGHT_GRACE
         removed = 0
-        for f in files:
+        for mtime, f in entries:
             if removed >= excess:
                 break
             try:
-                if f.stat().st_mtime > cutoff:
+                if mtime > cutoff:
                     continue          # 刚写入，可能正在发送，跳过
+                if str(f.absolute()) in inflight:
+                    continue          # 正在发送途中，跳过
                 f.unlink()
                 removed += 1
             except OSError:
-                pass
+                continue
         return removed
 
     def _schedule_cache_cleanup(self) -> None:
@@ -1199,20 +1306,24 @@ class AgnesImageGenPlugin(BasePlugin):
                 header, b64_data = reference.split(",", 1)
                 if ";base64" not in header:
                     return None
-                raw = base64.b64decode(b64_data, validate=True)
+                # 去掉换行/空白（粘贴的 data URL 常见）
+                raw = base64.b64decode("".join(b64_data.split()), validate=True)
             except Exception:
                 logger.warning("[agnes_image_gen] 参考图 data URL 解析失败")
                 return None
-            mime = self._sniff_image_mime(raw) or (
-                header[5:].split(";")[0] if header.startswith("data:") else ""
+            header_mime = (
+                header[5:].split(";")[0].strip().lower()
+                if header.startswith("data:")
+                else ""
             )
+            mime = self._sniff_image_mime(raw) or header_mime
             if not mime:
                 return None
             out, out_mime = await self._normalize_reference_bytes(raw, mime)
             if out is None:
                 return None
-            # 未做任何处理时直接复用原字符串，省一次 base64 编码
-            if out is raw and out_mime == mime:
+            # 未做任何处理且 header MIME 也一致时直接复用原字符串，省一次 base64 编码
+            if out is raw and out_mime == mime and header_mime == mime:
                 return reference
             b64 = await asyncio.to_thread(
                 lambda d: base64.b64encode(d).decode("ascii"), out
@@ -1236,6 +1347,17 @@ class AgnesImageGenPlugin(BasePlugin):
             # 读取并转换为 base64 data URL
             # 读盘 + base64 编码都是同步阻塞操作：20MB 图会让事件循环停摆约 100ms，
             # 统一丢线程池执行（小文件同样走这里，开销可忽略）
+            # 读前先看文件大小，避免超大文件先整个读进内存再检查
+            try:
+                file_stat = await asyncio.to_thread(ref_path.stat)
+            except OSError:
+                file_stat = None
+            if file_stat is not None and file_stat.st_size > _MAX_REFERENCE_FILE_BYTES:
+                logger.warning(
+                    f"[agnes_image_gen] 参考图文件过大（{file_stat.st_size} bytes > "
+                    f"{_MAX_REFERENCE_FILE_BYTES}），已拒绝: {ref_path}"
+                )
+                return None
             img_data = await asyncio.to_thread(ref_path.read_bytes)
             # MIME 以魔数为准，扩展名只作兜底（模型常把 png 存成 .jpg）
             mime = self._sniff_image_mime(img_data)
@@ -1292,7 +1414,21 @@ class AgnesImageGenPlugin(BasePlugin):
                         logger.error(f"[agnes_image_gen] {err}")
                         return None, err
 
-                    data = await resp.read()
+                    content_length = resp.content_length
+                    if content_length is not None and content_length > _MAX_DOWNLOAD_BYTES:
+                        err = f"下载文件过大（{content_length} bytes > {_MAX_DOWNLOAD_BYTES}）: {url[:100]}"
+                        logger.error(f"[agnes_image_gen] {err}")
+                        return None, err
+                    chunks: List[bytes] = []
+                    size = 0
+                    async for chunk in resp.content.iter_chunked(1024 * 1024):
+                        size += len(chunk)
+                        if size > _MAX_DOWNLOAD_BYTES:
+                            err = f"下载文件过大（超过 {_MAX_DOWNLOAD_BYTES} bytes）: {url[:100]}"
+                            logger.error(f"[agnes_image_gen] {err}")
+                            return None, err
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
                     local_path = self._storage_dir / filename
                     # 让文件名与真实内容一致：官方 QQ 适配器会把文件名作为
                     # file_name 上报给平台，扩展名与内容不符可能被拒或误判格式。
@@ -1316,26 +1452,38 @@ class AgnesImageGenPlugin(BasePlugin):
     # ── Session ID 构造 ──────────────────────────────────────────
 
     @staticmethod
-    def _get_sid(event: KiraMessageBatchEvent) -> str:
+    def _is_subagent_event(event) -> bool:
+        """官方子代理事件（SubAgentEvent 带 agent_session 字段）"""
+        return event is not None and getattr(event, "agent_session", None) is not None
+
+    @staticmethod
+    def _get_sid(event) -> str:
         """从批量事件中提取 session_id
 
         格式: {adapter_name}:{session_type}:{target_id}
         例: qq:gm:123456789 或 qq:dm:987654321
         """
-        if event.sid:
-            return event.sid
+        if event is None:
+            return ""
+        try:
+            sid = getattr(event, "sid", "")
+        except Exception:
+            sid = ""
+        if sid:
+            return str(sid)
 
-        adapter = event.adapter.name if event.adapter else "qq"
+        adapter_obj = getattr(event, "adapter", None)
+        adapter = getattr(adapter_obj, "name", None) or "qq"
 
-        if event.messages:
-            last_msg = event.messages[-1]
-            if hasattr(last_msg, "group") and last_msg.group:
-                return f"{adapter}:gm:{last_msg.group.group_id}"
-            else:
-                sender_id = (
-                    last_msg.sender.user_id if hasattr(last_msg, "sender") and last_msg.sender else "0"
-                )
-                return f"{adapter}:dm:{sender_id}"
+        messages = getattr(event, "messages", None) or []
+        if messages:
+            last_msg = messages[-1]
+            group = getattr(last_msg, "group", None)
+            if group:
+                return f"{adapter}:gm:{getattr(group, 'group_id', '0')}"
+            sender = getattr(last_msg, "sender", None)
+            sender_id = getattr(sender, "user_id", "0") if sender else "0"
+            return f"{adapter}:dm:{sender_id}"
 
         return f"{adapter}:dm:0"
 
@@ -1372,17 +1520,21 @@ class AgnesImageGenPlugin(BasePlugin):
 
     async def _send_image_directly(
         self, event: KiraMessageBatchEvent, local_path: str
-    ) -> bool:
-        """通过 MessageChain 直接发送单张图片"""
+    ) -> tuple[bool, str]:
+        """通过 MessageChain 直接发送单张图片，返回 (是否成功, 错误信息)"""
         try:
             sid = self._get_sid(event)
             img = Image(local_path, caption="")
             chain = MessageChain([img])
             result = await self.ctx.send_message_chain(sid, chain)
-            return result.ok
+            if not getattr(result, "ok", False):
+                err = getattr(result, "err", "") or "未知错误"
+                logger.warning(f"[agnes_image_gen] 直接发送失败: {err}")
+                return False, err
+            return True, ""
         except Exception as e:
             logger.error(f"[agnes_image_gen] 直接发送失败: {e}")
-            return False
+            return False, str(e)
 
     async def _send_forward_images(
         self, event: KiraMessageBatchEvent, local_paths: List[str]
@@ -1392,8 +1544,9 @@ class AgnesImageGenPlugin(BasePlugin):
         参考 pixiv_image_searcher 插件的实现模式。
         非 QQ 平台或不支持时返回 False，调用方应回退到直接发送。
         """
-        # 平台筛选：合并转发仅 QQ 支持
-        if event.adapter.platform != "QQ":
+        # 平台筛选：合并转发仅 QQ 支持（event.adapter 可能为 None）
+        adapter_info = getattr(event, "adapter", None)
+        if getattr(adapter_info, "platform", None) != "QQ":
             logger.debug("[agnes_image_gen] 非 QQ 平台，跳过合并转发")
             return False
 
@@ -1426,18 +1579,28 @@ class AgnesImageGenPlugin(BasePlugin):
             return False
 
         # 获取机器人信息
-        adapter_config = adapter_inst.config if hasattr(adapter_inst, "config") else {}
+        adapter_config = getattr(adapter_inst, "config", None) or {}
         bot_nick = (
             adapter_config.get("nickname", "")
             or adapter_config.get("bot_name", "")
             or "Kira"
         )
 
-        if event.messages:
-            last_msg = event.messages[-1]
-            self_id = str(last_msg.self_id) if last_msg.self_id else str(event.self_id)
-        else:
-            self_id = str(event.self_id) if hasattr(event, "self_id") else ""
+        self_id = ""
+        messages = getattr(event, "messages", None) or []
+        if messages:
+            last_msg = messages[-1]
+            last_self_id = getattr(last_msg, "self_id", "")
+            if last_self_id:
+                self_id = str(last_self_id)
+        if not self_id:
+            try:
+                self_id = str(getattr(event, "self_id", "") or "")
+            except Exception:
+                self_id = ""
+        if not self_id:
+            # 子代理事件可能没有 bot 信息，用适配器配置的机器人 QQ 兜底
+            self_id = str(adapter_config.get("bot_pid", "") or "")
 
         # 构造合并转发节点
         nodes = []
@@ -1461,7 +1624,13 @@ class AgnesImageGenPlugin(BasePlugin):
                 client.send_action) else {}
             params = {"group_id": int(target_id)} if session_type == "gm" else {"user_id": int(target_id)}
             params["messages"] = nodes
-            await client.send_action("send_forward_msg", params, **kw)
+            resp = await client.send_action("send_forward_msg", params, **kw)
+            # NapCat 等 OneBot 实现失败时返回 {"status": "failed"} 而不是抛异常
+            if not isinstance(resp, dict) or resp.get("status") != "ok":
+                logger.error(
+                    f"[agnes_image_gen] 合并转发返回失败: {str(resp)[:200]}"
+                )
+                return False
             logger.info(
                 f"[agnes_image_gen] 合并转发成功 ({len(local_paths)} 张) -> {sid}"
             )
@@ -1474,29 +1643,46 @@ class AgnesImageGenPlugin(BasePlugin):
 
     async def _download_and_send_locked(
         self, sid: str, event: KiraMessageBatchEvent, image_urls: List[str]
-    ) -> tuple[List[str], str]:
+    ) -> tuple[List[str], List[str], List[str], str]:
         """并发下载 + 串行发送
 
         下载是纯 I/O，各任务并行进行（互不阻塞，吞吐最高）；
         只有"发送"这一步按会话持锁，保证同一会话的消息顺序与合并转发完整性。
+
+        Returns:
+            (下载成功的本地路径, 发送成功的路径, 错误列表, 实际发送方式)
         """
         local_paths, errors = await self._download_all(image_urls)
         if not local_paths:
-            return [], "；".join(errors) or "所有图片下载失败"
+            return [], [], errors, ""
 
-        async with self._send_lock(sid):
-            send_errors = await self._send_paths(event, local_paths)
+        inflight = getattr(self, "_inflight_paths", None)
+        if inflight is None:
+            inflight = set()
+            self._inflight_paths = inflight
+        inflight.update(local_paths)
+        try:
+            async with self._send_lock_ctx(sid):
+                try:
+                    sent_paths, send_errors, send_mode = await self._send_paths(
+                        event, local_paths
+                    )
+                except Exception as e:
+                    logger.exception("[agnes_image_gen] 发送过程异常")
+                    sent_paths, send_errors, send_mode = [], [f"发送异常: {e}"], ""
+        finally:
+            inflight.difference_update(local_paths)
 
         errors.extend(send_errors)
 
-        # 不保留则删除本地文件
-        if not self.save_generated:
+        # 不保留则删除本地文件：全部下载都发送成功才删，有失败则保留以便重试
+        if not self.save_generated and len(sent_paths) == len(local_paths):
             await self._delete_files(local_paths)
 
         # 运行期缓存清理（旧实现只在启动时清理一次，长期运行会无限增长）
         self._schedule_cache_cleanup()
 
-        return local_paths, "；".join(errors)
+        return local_paths, sent_paths, errors, send_mode
 
     async def _download_all(self, image_urls: List[str]) -> tuple[List[str], List[str]]:
         """并发下载所有图片，返回 (成功路径, 错误列表)（保持原顺序）"""
@@ -1525,68 +1711,60 @@ class AgnesImageGenPlugin(BasePlugin):
 
     async def _send_paths(
         self, event: KiraMessageBatchEvent, local_paths: List[str]
-    ) -> List[str]:
-        """按配置发送已下载的图片，返回错误列表"""
-        errors: List[str] = []
-        if self.send_as_forward and len(local_paths) > 1:
-            ok = await self._send_forward_images(event, local_paths)
-            if not ok:
-                logger.info("[agnes_image_gen] 合并转发失败，回退到逐张直接发送")
-                for path in local_paths:
-                    if not await self._send_image_directly(event, path):
-                        errors.append(f"直接发送失败: {path}")
-        else:
-            for path in local_paths:
-                if not await self._send_image_directly(event, path):
-                    errors.append(f"直接发送失败: {path}")
-        return errors
-
-    async def _download_and_send(
-        self, event: KiraMessageBatchEvent, image_urls: List[str]
-    ) -> tuple[List[str], str]:
-        """下载图片并发送到聊天（同步模式入口，无会话锁包装）
-
-        流程: 并发下载 → 按配置选择发送方式 → 返回成功路径列表
+    ) -> tuple[List[str], List[str], str]:
+        """按配置发送已下载的图片
 
         Returns:
-            (成功下载的本地路径列表, 错误信息)。全部成功时错误信息为空字符串
+            (发送成功的路径列表, 错误列表, 实际发送方式)
         """
-        local_paths, errors = await self._download_all(image_urls)
-        if not local_paths:
-            return [], "；".join(errors) or "所有图片下载失败"
+        if self.send_as_forward and len(local_paths) > 1:
+            ok = await self._send_forward_images(event, local_paths)
+            if ok:
+                return list(local_paths), [], "合并转发"
+            logger.info("[agnes_image_gen] 合并转发失败，回退到逐张直接发送")
 
-        errors.extend(await self._send_paths(event, local_paths))
-
-        # 不保留则删除本地文件
-        if not self.save_generated:
-            await self._delete_files(local_paths)
-
-        # 运行期缓存清理（旧实现只在启动时清理一次，长期运行会无限增长）
-        self._schedule_cache_cleanup()
-
-        return local_paths, "；".join(errors)
+        sent_paths: List[str] = []
+        errors: List[str] = []
+        for path in local_paths:
+            ok, err = await self._send_image_directly(event, path)
+            if ok:
+                sent_paths.append(path)
+            else:
+                errors.append(f"直接发送失败: {path}（{err}）")
+        return sent_paths, errors, "直接发送"
 
     # ── LLM 工具 ─────────────────────────────────────────────────
 
+    @staticmethod
+    def _paths_block(paths: List[str]) -> str:
+        return "\n".join(f"  - {p}" for p in paths)
+
+    @staticmethod
+    def _join_errors(errors: List[str], default: str = "未知错误") -> str:
+        text = "；".join(str(e) for e in errors if e)
+        return text or default
+
     @register.tool(
-        name="agnes_image_gen",
+        name=TOOL_NAME,
         description=TOOL_DESCRIPTION,
         params=TOOL_PARAMS,
     )
     async def agnes_image_gen(
         self,
-        event: KiraMessageBatchEvent,
-        prompt: str,
+        event: Optional[KiraMessageBatchEvent] = None,
+        prompt: str = "",
         size: Optional[str] = None,
         ratio: Optional[str] = None,
         custom_size: Optional[str] = None,
         count: int = 1,
         reference_images: Optional[List[str]] = None,
+        send: Optional[bool] = None,
     ) -> str:
         """Agnes AI 图片生成工具
 
         由 LLM 通过 function calling 自动调用。
-        生成图片 → 下载 → 发送 → 返回结果提示给 LLM。
+        send=true（默认）：生成 → 下载 → 发送 → 返回结果提示给 LLM。
+        send=false：只生成并保存到本地，不发送；同步返回路径（主会话异步模式下完成通知）。
         """
         # 配置校验
         if not self.api_key:
@@ -1595,17 +1773,41 @@ class AgnesImageGenPlugin(BasePlugin):
                 "请管理员在 KiraAI WebUI 的插件设置中填写 API Key。"
             )
 
+        if not isinstance(prompt, str) or not prompt.strip():
+            return "错误：prompt 不能为空，请填写完整的生图提示词。"
+
         # 参数校验：未传或非法时回退到插件配置的默认值
+        raw_size = size
         if size is None or size not in SIZE_OPTIONS:
             size = self.default_size
         if ratio is None or ratio not in RATIO_OPTIONS:
             ratio = self.default_ratio
-        count = max(1, min(self.max_count, int(count or 1)))
+        count = max(1, min(self.max_count, _safe_int(count, 1)))
 
-        # 自定义精确尺寸：LLM 传了合法值优先用；否则用插件配置的宽高；都没有则用档位
-        custom_size = (custom_size or "").strip().lower()
+        # 自定义精确尺寸：LLM 传了合法值优先用；size 传了 WxH 也兼容；
+        # 否则用插件配置的宽高；都没有则用档位
+        custom_size = (
+            custom_size.strip().lower() if isinstance(custom_size, str) else ""
+        )
+        if not custom_size and isinstance(raw_size, str):
+            maybe_size = raw_size.strip().lower()
+            if re.fullmatch(r"\d{2,5}x\d{2,5}", maybe_size):
+                custom_size = maybe_size
         if not re.fullmatch(r"\d{2,5}x\d{2,5}", custom_size):
             custom_size = self.custom_size
+
+        # 是否发送 / 是否异步
+        is_subagent = self._is_subagent_event(event)
+        if event is None:
+            send_enabled = False
+        else:
+            send_enabled = _parse_bool(send, not is_subagent)
+        # 主会话 send=false 跟随 async_generate；子代理 send=false 一律同步；无会话同步
+        async_mode = (
+            bool(self.async_generate)
+            and event is not None
+            and not (is_subagent and not send_enabled)
+        )
 
         # 收集参考图：reference_images 的顺序就是最终顺序（不重排、不去重）
         if isinstance(reference_images, str):
@@ -1705,13 +1907,14 @@ class AgnesImageGenPlugin(BasePlugin):
             f"[agnes_image_gen] 开始生成: "
             f"模式={mode_str}, 尺寸={size_desc}, "
             f"数量={count}, 参考图={len(ref_urls)}张, "
+            f"send={'true' if send_enabled else 'false'}, "
             f"prompt={full_prompt[:100]}..."
         )
 
-        # 同步模式（async_generate=false）：保持原行为，工具等生成完再返回
-        if not self.async_generate:
+        # ── 同步模式（async_generate=false / 子代理 send=false / 无会话）──
+        if not async_mode:
             sid = self._get_sid(event)
-            urls, err = await self._generate_images(
+            urls, gen_err = await self._generate_images(
                 prompt=full_prompt,
                 size=req_size,
                 ratio=ratio if use_ratio else "1:1",
@@ -1721,35 +1924,87 @@ class AgnesImageGenPlugin(BasePlugin):
             if not urls:
                 return (
                     "生成失败：Agnes AI API 调用失败（已自动重试 3 次）。\n"
-                    f"具体错误：{err}\n"
+                    f"具体错误：{gen_err}\n"
                     "请把具体错误转述给用户。"
                 )
-            sent_paths, dl_err = await self._download_and_send_locked(
-                sid, event, urls
+
+            if not send_enabled:
+                local_paths, errors = await self._download_all(urls)
+                if not local_paths:
+                    return (
+                        "生成失败：API 返回了图片链接，但所有图片下载失败。\n"
+                        f"具体错误：{self._join_errors(errors)}\n"
+                        "请把具体错误转述给用户。"
+                    )
+                self._schedule_cache_cleanup()
+                paths_str = self._paths_block(local_paths)
+                n = len(local_paths)
+                partial = bool(errors) or bool(gen_err)
+                n_label = f"{n}/{count}" if partial else str(n)
+                notes = ""
+                if gen_err:
+                    notes += f"\n部分生成失败：{gen_err}"
+                if errors:
+                    notes += f"\n部分失败：{self._join_errors(errors)}"
+                return (
+                    f"已生成并保存 {n_label} 张图片（未发送到聊天）。\n"
+                    "──────────────────────\n"
+                    f"模式：{mode_str}  尺寸：{size_desc}\n"
+                    "──────────────────────\n"
+                    f"生成的文件：\n{paths_str}{notes}"
+                )
+
+            local_paths, sent_paths, errors, send_mode = (
+                await self._download_and_send_locked(sid, event, urls)
             )
-            if not sent_paths:
+            if not local_paths:
                 return (
                     "生成失败：API 返回了图片链接，但所有图片下载或发送均失败。\n"
-                    f"具体错误：{dl_err}\n"
+                    f"具体错误：{self._join_errors(errors)}\n"
                     "请把具体错误转述给用户。"
                 )
-            send_mode = (
-                "合并转发"
-                if (self.send_as_forward and len(sent_paths) > 1)
-                else "直接发送"
-            )
-            paths_str = "\n".join(f"  - {p}" for p in sent_paths)
+            paths_str = self._paths_block(local_paths)
+            sent = len(sent_paths)
+            downloaded = len(local_paths)
+            gen_note = f"\n部分生成失败：{gen_err}" if gen_err else ""
+            if sent == 0:
+                return (
+                    "图片已生成并保存，但发送到聊天失败。\n"
+                    "──────────────────────\n"
+                    f"模式：{mode_str}  尺寸：{size_desc}\n"
+                    "──────────────────────\n"
+                    f"具体错误：{self._join_errors(errors)}\n"
+                    f"生成的文件：\n{paths_str}{gen_note}\n"
+                    "请把具体错误转述给用户。"
+                )
+            if sent < downloaded:
+                return (
+                    f"已发送 {sent}/{downloaded} 张图片到当前聊天，部分发送失败。\n"
+                    "──────────────────────\n"
+                    f"模式：{mode_str}  尺寸：{size_desc}\n"
+                    "──────────────────────\n"
+                    f"具体错误：{self._join_errors(errors)}\n"
+                    f"生成的文件：\n{paths_str}{gen_note}\n"
+                    "请把具体错误转述给用户。"
+                )
+            partial = bool(errors) or bool(gen_err)
+            n_label = f"{sent}/{count}" if partial else str(sent)
+            notes = ""
+            if gen_err:
+                notes += f"\n部分生成失败：{gen_err}"
+            if errors:
+                notes += f"\n部分失败：{self._join_errors(errors)}"
             return (
-                f"已成功以「{send_mode}」发送 {len(sent_paths)} 张图片到当前聊天。\n"
-                f"──────────────────────\n"
+                f"已成功以「{send_mode}」发送 {n_label} 张图片到当前聊天。\n"
+                "──────────────────────\n"
                 f"模式：{mode_str}  尺寸：{size_desc}\n"
-                f"──────────────────────\n"
-                f"这些图片已由工具直接发送完毕，你无需再次发送，也禁止使用 <file> 标签。\n"
-                f"请用中文简短告知用户图片已生成即可，不要重复描述图片内容。\n"
-                f"生成的文件：\n{paths_str}"
+                "──────────────────────\n"
+                "这些图片已由工具直接发送完毕，你无需再次发送，也禁止使用 <file> 标签。\n"
+                "请用中文简短告知用户图片已生成即可，不要重复描述图片内容。\n"
+                f"生成的文件：\n{paths_str}{notes}"
             )
 
-        # 异步模式（默认）：工具快速返回，后台生成+下载+发送，完成后 publish_notice 通知 LLM 接话
+        # ── 异步模式（主 IM 会话 async_generate=true）────────────────
         # 并发：同一会话允许 max_concurrent_per_session 个任务，全局 max_concurrent_global 个
         sid = self._get_sid(event)
         reject = self._reject_reason(sid)
@@ -1765,7 +2020,7 @@ class AgnesImageGenPlugin(BasePlugin):
             try:
                 # 全局并发闸门：排队等待期间槽位已占用，因此上限判断是准确的
                 async with self._global_semaphore:
-                    urls, err = await self._generate_images(
+                    urls, gen_err = await self._generate_images(
                         prompt=full_prompt,
                         size=req_size,
                         ratio=ratio if use_ratio else "1:1",
@@ -1776,32 +2031,83 @@ class AgnesImageGenPlugin(BasePlugin):
                         await self._publish_notice(
                             sid,
                             "系统通知：图片生成失败（Agnes API 调用失败，已自动重试3次）。\n"
-                            f"具体错误：{err}\n"
+                            f"具体错误：{gen_err}\n"
                             "请把具体错误转述给用户。",
                         )
                         return
-                    sent, dl_err = await self._download_and_send_locked(sid, event_snapshot, urls)
-                    if not sent:
+
+                    if not send_enabled:
+                        local_paths, errors = await self._download_all(urls)
+                        if not local_paths:
+                            await self._publish_notice(
+                                sid,
+                                "系统通知：图片生成成功但下载失败（未发送到聊天）。"
+                                f"具体错误：{self._join_errors(errors)}。"
+                                "请把具体错误转述给用户。",
+                            )
+                            return
+                        self._schedule_cache_cleanup()
+                        paths_str = self._paths_block(local_paths)
+                        n = len(local_paths)
+                        partial = bool(errors) or bool(gen_err)
+                        n_label = f"{n}/{count}" if partial else str(n)
+                        notes = ""
+                        if gen_err:
+                            notes += f"\n部分生成失败：{gen_err}"
+                        if errors:
+                            notes += f"\n部分失败：{self._join_errors(errors)}"
                         await self._publish_notice(
                             sid,
-                            "系统通知：图片生成成功但下载/发送失败。\n"
-                            f"具体错误：{dl_err}\n"
+                            f"系统通知：{mode_str}完成，已生成并保存 {n_label} 张图片"
+                            f"（未发送到聊天），尺寸 {size_desc}。"
+                            f"请告知用户图片已生成，文件路径：\n{paths_str}{notes}",
+                        )
+                        return
+
+                    local_paths, sent_paths, errors, send_mode = (
+                        await self._download_and_send_locked(sid, event_snapshot, urls)
+                    )
+                    if not local_paths:
+                        await self._publish_notice(
+                            sid,
+                            "系统通知：图片生成成功但下载/发送失败。"
+                            f"具体错误：{self._join_errors(errors)}。"
                             "请把具体错误转述给用户。",
                         )
                         return
-                    send_mode = (
-                        "合并转发"
-                        if (self.send_as_forward and len(sent) > 1)
-                        else "直接发送"
-                    )
-                    paths_str = "\n".join(f"  - {p}" for p in sent)
-                    await self._publish_notice(
-                        sid,
-                        f"系统通知：{mode_str}完成，{len(sent)} 张图片已以「{send_mode}」发送到聊天，"
-                        f"尺寸 {size_desc}。"
-                        "请用一两句话告知用户图片已生成，不要重复发送、不要使用 <file> 标签。"
-                        f"生成的文件：\n{paths_str}",
-                    )
+                    paths_str = self._paths_block(local_paths)
+                    sent = len(sent_paths)
+                    downloaded = len(local_paths)
+                    gen_note = f"\n部分生成失败：{gen_err}" if gen_err else ""
+                    if sent == 0:
+                        notice = (
+                            f"系统通知：{mode_str}完成，但图片发送到聊天失败。"
+                            f"具体错误：{self._join_errors(errors)}。"
+                            "请把具体错误转述给用户。"
+                            f"生成的文件：\n{paths_str}{gen_note}"
+                        )
+                    elif sent < downloaded:
+                        notice = (
+                            f"系统通知：{mode_str}完成，已发送 {sent}/{downloaded} 张图片到聊天，"
+                            f"部分发送失败。具体错误：{self._join_errors(errors)}。"
+                            "请把具体错误转述给用户。"
+                            f"生成的文件：\n{paths_str}{gen_note}"
+                        )
+                    else:
+                        partial = bool(errors) or bool(gen_err)
+                        n_label = f"{sent}/{count}" if partial else str(sent)
+                        notes = ""
+                        if gen_err:
+                            notes += f"\n部分生成失败：{gen_err}"
+                        if errors:
+                            notes += f"\n部分失败：{self._join_errors(errors)}"
+                        notice = (
+                            f"系统通知：{mode_str}完成，{n_label} 张图片已以「{send_mode}」"
+                            f"发送到聊天，尺寸 {size_desc}。"
+                            "请用一两句话告知用户图片已生成，不要重复发送、不要使用 <file> 标签。"
+                            f"生成的文件：\n{paths_str}{notes}"
+                        )
+                    await self._publish_notice(sid, notice)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1830,8 +2136,14 @@ class AgnesImageGenPlugin(BasePlugin):
         )
         self._gen_tasks[task_id] = task
         busy = self._session_busy(sid)
+        if send_enabled:
+            return (
+                f"✅ 已开始生成图片（{mode_str}，{size_desc}），需要一点时间，"
+                f"完成后会自动发送到聊天，请告知用户稍候。"
+                f"（本会话在途任务 {busy}/{self.max_concurrent_per_session}）"
+            )
         return (
             f"✅ 已开始生成图片（{mode_str}，{size_desc}），需要一点时间，"
-            f"完成后会自动发送到聊天，请告知用户稍候。"
+            f"完成后会通知（不发送到聊天），请告知用户稍候。"
             f"（本会话在途任务 {busy}/{self.max_concurrent_per_session}）"
         )
